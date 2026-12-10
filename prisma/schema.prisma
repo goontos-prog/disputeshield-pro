@@ -1,0 +1,113 @@
+// DisputeShield Prisma 스키마 (Render 프로덕션 배포용 PostgreSQL 설정)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Shopify 공식 OAuth 세션 스토리지 모델 (@shopify/shopify-app-session-storage-prisma v11 완벽 호환 - 17개 표준 컬럼 완비)
+model Session {
+  id                  String    @id
+  shop                String
+  state               String
+  isOnline            Boolean   @default(false)
+  scope               String?
+  expires             DateTime?
+  accessToken         String
+  userId              BigInt?
+  firstName           String?
+  lastName            String?
+  email               String?
+  accountOwner        Boolean   @default(false)
+  locale              String?
+  collaborator        Boolean?  @default(false)
+  emailVerified       Boolean?  @default(false)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
+}
+
+// 스토어별 환불 정책, 고객지원 연락처, 기본 택배 증빙 템플릿 및 구독 상태
+model ShopPolicy {
+  id                   String    @id @default(cuid())
+  shop                 String    @unique
+  storeDisplayName     String    @default("")
+  supportEmail         String    @default("")
+  refundPolicyUrl      String    @default("")
+  termsPolicyUrl       String    @default("")
+  returnWindowDays     Int       @default(30)
+  defaultCarrier       String    @default("UPS")
+  signatureThreshold   Float     @default(150.0)
+  carrierProofTemplate String    @default("All shipments are scanned at dispatch with carrier tracking confirmation, package weight verification, and automated buyer delivery notifications.")
+  currency             String    @default("USD")
+  planName             String    @default("DisputeShield Pro")
+  subscriptionStatus   String    @default("TRIALING")
+  chargeId             String?
+  trialEndsAt          DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+}
+
+// 차지백 방어 케이스 및 AI 영문 반박 리포트 증빙 데이터
+model DisputeCase {
+  id                    String    @id @default(cuid())
+  shop                  String
+  shopifyOrderId        String
+  shopifyDisputeId      String?
+  orderNumber           String
+  reason                String
+  status                String    @default("NEEDS_RESPONSE")
+  amount                Float
+  currency              String    @default("USD")
+  dueDate               DateTime
+  carrier               String    @default("UPS")
+  trackingNumber        String    @default("")
+  deliveryStatus        String    @default("DELIVERED")
+  deliveredAt           DateTime?
+  deliveryProofNote     String    @default("")
+  avsResult             String    @default("Y - Street & Postal Code Match")
+  cvvResult             String    @default("M - CVV2 Cryptographic Match")
+  billingZipMatch       Boolean   @default(true)
+  priorOrdersCount      Int       @default(0)
+  lineItemsSummary      String    @default("")
+  customerRef           String    @default("")
+  customerNotes         String    @default("")
+  rebuttalLetterText    String?
+  evidenceChecklistJson String    @default("[]")
+  aiSource              String?
+  evidenceGeneratedAt   DateTime?
+  orderCreatedAt        DateTime  @default(now())
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([shop, status])
+  @@index([shop, dueDate])
+}
+
+// 상습 환불 및 차지백 위험 구매자 감시 목록 (익명화 해시/마스킹 식별자 기반)
+model RiskCustomer {
+  id                  String   @id @default(cuid())
+  shop                String
+  customerKey         String
+  maskedIdentifier    String
+  lastOrderNumber     String   @default("")
+  totalOrders         Int      @default(1)
+  refundCount         Int      @default(0)
+  disputeCount        Int      @default(0)
+  totalRefundedAmount Float    @default(0)
+  totalDisputedAmount Float    @default(0)
+  riskScore           Int      @default(25)
+  riskLevel           String   @default("LOW")
+  recommendedAction   String   @default("Standard Fulfillment")
+  riskReasonsJson     String   @default("[]")
+  requireSignature    Boolean  @default(false)
+  lastIncidentAt      DateTime @default(now())
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@unique([shop, customerKey])
+  @@index([shop, riskLevel])
+}

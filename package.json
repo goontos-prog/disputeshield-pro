@@ -1,0 +1,53 @@
+{
+  "name": "dispute-shield",
+  "private": true,
+  "version": "1.0.0",
+  "description": "DisputeShield - Automated Chargeback Defense, AI Rebuttal Evidence PDF Generator & Repeat Refunder Watchlist",
+  "license": "UNLICENSED",
+  "sideEffects": false,
+  "type": "module",
+  "scripts": {
+    "build": "prisma generate && remix vite:build",
+    "start": "prisma migrate deploy && remix-serve ./build/server/index.js",
+    "start:web": "remix-serve ./build/server/index.js",
+    "dev": "remix vite:dev --port 3000",
+    "setup": "prisma generate && prisma migrate deploy",
+    "db:migrate": "prisma migrate dev",
+    "db:push": "prisma db push",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@google/genai": "^3.8.0",
+    "@prisma/client": "^6.19.3",
+    "@remix-run/node": "^2.17.5",
+    "@remix-run/react": "^2.17.5",
+    "@remix-run/serve": "^2.17.5",
+    "@shopify/app-bridge-react": "^4.3.1",
+    "@shopify/polaris": "^13.9.5",
+    "@shopify/polaris-icons": "^9.3.1",
+    "@shopify/shopify-api": "^15.1.4",
+    "@shopify/shopify-app-remix": "^6.0.8",
+    "@shopify/shopify-app-session-storage-prisma": "^11.0.6",
+    "isbot": "^5.2.5",
+    "pdf-lib": "^1.17.1",
+    "prisma": "^6.19.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@remix-run/dev": "^2.17.5",
+    "@types/node": "^22.13.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-tsconfig-paths": "^5.1.4",
+    "vitest": "^3.2.7"
+  },
+  "engines": {
+    "node": ">=20.10.0"
+  }
+}

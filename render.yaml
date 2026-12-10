@@ -1,0 +1,33 @@
+# Render 프로덕션 배포 블루프린트 (도메인 금지어 원천 배제: disputeshield-pro)
+services:
+  - type: web
+    name: disputeshield-pro
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: disputeshield-postgres
+          property: connectionString
+      - key: SHOPIFY_API_KEY
+        sync: false
+      - key: SHOPIFY_API_SECRET
+        sync: false
+      - key: SHOPIFY_APP_URL
+        value: "https://disputeshield-pro.onrender.com"
+      - key: SCOPES
+        value: read_orders
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DEMO_MODE
+        value: "false"
+
+databases:
+  - name: disputeshield-postgres
+    plan: basic-256mb
+    databaseName: disputeshield
+    user: disputeshield

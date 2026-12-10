@@ -1,0 +1,13 @@
+node_modules/
+.cache/
+.vite/
+build/
+public/build/
+*.sqlite
+*.sqlite-journal
+.env
+.env.*
+!.env.example
+.shopify/
+.DS_Store
+listing-assets/
