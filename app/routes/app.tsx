@@ -2,7 +2,6 @@ import { useEffect } from "react";
 import type { HeadersFunction, LoaderFunctionArgs } from "@remix-run/node";
 import { json } from "@remix-run/node";
 import {
-  Link,
   Outlet,
   useLoaderData,
   useLocation,
@@ -186,6 +185,20 @@ export default function EmbeddedAppLayout() {
   const isSubscribed =
     subscriptionStatus === "ACTIVE" || subscriptionStatus === "TRIALING";
 
+  const handleNavMenuClick = (
+    event: React.MouseEvent<HTMLAnchorElement>,
+    targetPath: string
+  ) => {
+    event.preventDefault();
+    navigate(
+      preserveEmbeddedSearch(targetPath, location.search, {
+        shop,
+        host,
+        ...(isEmbedded ? { embedded: "1" } : {}),
+      })
+    );
+  };
+
   // App Bridge v4 스크립트는 root.tsx의 <head> 최상단에서 단일 동기 로드되므로 중복 <script> 삽입을 막기 위해 isEmbeddedApp={false} 전달
   return (
     <AppProvider
@@ -193,15 +206,34 @@ export default function EmbeddedAppLayout() {
       apiKey={apiKey}
       i18n={polarisTranslations}
     >
-      {/* Shopify Admin 좌측 사이드바 네비게이션 메뉴 */}
+      {/* Shopify Admin 좌측 사이드바 네비게이션 메뉴: App Bridge v4 s.click() 호출 시 shop/host/embedded를 보존하여 SPA 전환 */}
       {isEmbedded && (
         <NavMenu>
-          <Link to="/app" rel="home">
+          <a
+            href="/app"
+            rel="home"
+            onClick={(e) => handleNavMenuClick(e, "/app")}
+          >
             Chargeback Defense
-          </Link>
-          <Link to="/app/risk">Repeat Refunder Watchlist</Link>
-          <Link to="/app/settings">Policy &amp; Proof Settings</Link>
-          <Link to="/app/billing">Plan &amp; Billing</Link>
+          </a>
+          <a
+            href="/app/risk"
+            onClick={(e) => handleNavMenuClick(e, "/app/risk")}
+          >
+            Repeat Refunder Watchlist
+          </a>
+          <a
+            href="/app/settings"
+            onClick={(e) => handleNavMenuClick(e, "/app/settings")}
+          >
+            Policy &amp; Proof Settings
+          </a>
+          <a
+            href="/app/billing"
+            onClick={(e) => handleNavMenuClick(e, "/app/billing")}
+          >
+            Plan &amp; Billing
+          </a>
         </NavMenu>
       )}
 

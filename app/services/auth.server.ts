@@ -121,7 +121,7 @@ const EMBEDDED_CTX_COOKIE = "ds_embedded_ctx";
 
 export function buildEmbeddedContextCookie(shop: string, host: string): string {
   const payload = encodeURIComponent(JSON.stringify({ shop, host }));
-  return `${EMBEDDED_CTX_COOKIE}=${payload}; Path=/; Max-Age=86400; SameSite=None; Secure; HttpOnly`;
+  return `${EMBEDDED_CTX_COOKIE}=${payload}; Path=/; Max-Age=86400; SameSite=None; Secure; Partitioned; HttpOnly`;
 }
 
 function parseEmbeddedContextCookie(request: Request): {
