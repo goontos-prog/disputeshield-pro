@@ -12,15 +12,21 @@ import {
   hashCustomerKey,
   maskBuyerIdentifier,
 } from "~/services/risk-engine.server";
-import { cleanEnv } from "~/shopify.server";
+import {
+  cleanEnv,
+  configuredApiKey,
+  DEFAULT_PUBLIC_CLIENT_ID,
+} from "~/shopify.server";
 import { enforceShopifyIframeHeaders } from "~/utils/iframe-headers.server";
 
 describe("DisputeShield Core Defense, PDF & Compliance Engine", () => {
-  it("strips accidental quotes and whitespace from environment variables", () => {
+  it("strips accidental quotes and whitespace from environment variables and defaults to public Client ID", () => {
     expect(cleanEnv('  "https://disputeshield-pro.onrender.com"  ')).toBe(
       "https://disputeshield-pro.onrender.com"
     );
     expect(cleanEnv(undefined, "read_orders")).toBe("read_orders");
+    expect(DEFAULT_PUBLIC_CLIENT_ID).toBe("0f7d98abe66710c495be0ce56b4b0146");
+    expect(configuredApiKey).toBe(DEFAULT_PUBLIC_CLIENT_ID);
   });
 
   it("removes X-Frame-Options and enforces Shopify Admin iframe CSP header", () => {

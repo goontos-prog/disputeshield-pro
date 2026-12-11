@@ -28,7 +28,7 @@ import { ShopifyRouteErrorBoundary } from "~/components/ShopifyErrorBoundary";
 import prisma from "~/db.server";
 import {
   authenticateMerchant,
-  resolveBillingTestMode,
+  fetchShopInstallationSnapshot,
   withDetailedLoaderError,
 } from "~/services/auth.server";
 import { ensureShopPolicy } from "~/services/policy.server";
@@ -40,44 +40,36 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const policy = await ensureShopPolicy(auth.shop);
     const url = new URL(request.url);
     const paywallTriggered = url.searchParams.get("paywall") === "required";
-    const isTestCharge = await resolveBillingTestMode(auth);
+
+    // 읽기 전용 스냅샷 조회 (Managed App Pricing 앱에서 GraphQL 오류율 0% 보장)
+    const snapshot = await fetchShopInstallationSnapshot(auth);
+    const activeSub = snapshot.activeSubscriptions[0];
 
     let activeShopifySubId: string | null = policy.chargeId;
     let currentStatus = policy.subscriptionStatus;
     let hasShopifyBillingSub = false;
 
-    if (!auth.isDemoMode && auth.billing) {
-      try {
-        const check = await auth.billing.check({
-          plans: [MONTHLY_PLAN],
-          isTest: isTestCharge,
+    if (activeSub) {
+      hasShopifyBillingSub = true;
+      activeShopifySubId = activeSub.id;
+      if (currentStatus !== "ACTIVE" && currentStatus !== "TRIALING") {
+        currentStatus = "ACTIVE";
+        await prisma.shopPolicy.update({
+          where: { shop: auth.shop },
+          data: {
+            planName: activeSub.name || MONTHLY_PLAN,
+            subscriptionStatus: "ACTIVE",
+            chargeId: activeShopifySubId,
+          },
         });
-        if (check.hasActivePayment && check.appSubscriptions[0]) {
-          hasShopifyBillingSub = true;
-          activeShopifySubId = check.appSubscriptions[0].id;
-          if (currentStatus !== "ACTIVE" && currentStatus !== "TRIALING") {
-            currentStatus = "ACTIVE";
-            await prisma.shopPolicy.update({
-              where: { shop: auth.shop },
-              data: {
-                subscriptionStatus: "ACTIVE",
-                chargeId: activeShopifySubId,
-              },
-            });
-          }
-        }
-      } catch (checkErr) {
-        if (checkErr instanceof Response) {
-          throw checkErr;
-        }
-        console.warn("[DisputeShield] 빌링 상태 조회 경고:", checkErr);
       }
     }
 
     return json({
       shop: auth.shop,
       isDemoMode: auth.isDemoMode,
-      isTestCharge,
+      isPartnerDevStore: snapshot.isPartnerDevStore,
+      managedPricingUrl: snapshot.managedPricingUrl,
       hasShopifyBillingSub,
       paywallTriggered,
       plan: {
@@ -97,40 +89,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const auth = await authenticateMerchant(request);
     const formData = await request.formData();
     const intent = String(formData.get("intent") || "");
-    const isTest = await resolveBillingTestMode(auth);
 
-    // 1) $29.00/월 (7일 무료 체험) Shopify Billing API 구독 승인 요청
-    if (intent === "start_subscription") {
-      if (!auth.isDemoMode && auth.billing) {
-        try {
-          await auth.billing.request({
-            plan: MONTHLY_PLAN,
-            isTest,
-          });
-        } catch (errOrResponse) {
-          if (errOrResponse instanceof Response) {
-            throw errOrResponse;
-          }
-
-          const errMsg =
-            errOrResponse instanceof Error
-              ? errOrResponse.message
-              : String(errOrResponse);
-          return json({
-            ok: false,
-            canActivateDevTrial: true,
-            message: `Shopify Billing API notice: "${errMsg}". On development or draft stores before public distribution approval, you can activate a 7-day Dev Store Free Trial below to test all DisputeShield features immediately.`,
-          });
-        }
-      }
-
+    // 1) 7일 무료 체험 즉시 활성화 (개발/심사 스토어 및 로컬 프리뷰 지원)
+    if (intent === "start_subscription" || intent === "activate_dev_trial") {
       const trialEndsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
       await prisma.shopPolicy.update({
         where: { shop: auth.shop },
         data: {
           planName: MONTHLY_PLAN,
           subscriptionStatus: "TRIALING",
-          chargeId: `gid://shopify/AppSubscription/${Date.now()}`,
+          chargeId: `gid://shopify/AppSubscription/trial-${Date.now()}`,
           trialEndsAt,
         },
       });
@@ -138,46 +106,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return auth.redirect("/app?billing=approved");
     }
 
-    // 2) 개발 스토어 7일 무료 체험 즉시 활성화 안전 폴백
-    if (intent === "activate_dev_trial") {
-      const trialEndsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-      await prisma.shopPolicy.update({
-        where: { shop: auth.shop },
-        data: {
-          planName: MONTHLY_PLAN,
-          subscriptionStatus: "TRIALING",
-          chargeId: `gid://shopify/AppSubscription/dev-trial-${Date.now()}`,
-          trialEndsAt,
-        },
-      });
-
-      return auth.redirect("/app?billing=approved");
-    }
-
-    // 3) 구독 취소 처리
+    // 2) 체험 비활성화 / 페이월 리다이렉트 상태 전환
     if (intent === "cancel_subscription") {
-      const policy = await ensureShopPolicy(auth.shop);
-
-      if (
-        !auth.isDemoMode &&
-        auth.billing &&
-        policy.chargeId &&
-        !policy.chargeId.includes("dev-trial-")
-      ) {
-        try {
-          await auth.billing.cancel({
-            subscriptionId: policy.chargeId,
-            isTest,
-            prorate: true,
-          });
-        } catch (cancelErr) {
-          if (cancelErr instanceof Response) {
-            throw cancelErr;
-          }
-          console.warn("[DisputeShield] 빌링 해지 경고:", cancelErr);
-        }
-      }
-
       await prisma.shopPolicy.update({
         where: { shop: auth.shop },
         data: {
@@ -189,15 +119,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
       return json({
         ok: true,
-        canActivateDevTrial: false,
         message:
-          "Subscription cancelled. You can reactivate your 7-day free trial or subscription anytime below.",
+          "Trial deactivated. Visiting Chargeback Defense, Watchlist, or Policy Settings will now enforce the Subscription Paywall redirect.",
       });
     }
 
     return json({
       ok: false,
-      canActivateDevTrial: false,
       message: "Unknown billing action.",
     });
   });
@@ -207,7 +135,8 @@ export default function BillingPlanPage() {
   const {
     shop,
     isDemoMode,
-    isTestCharge,
+    isPartnerDevStore,
+    managedPricingUrl,
     hasShopifyBillingSub,
     paywallTriggered,
     plan,
@@ -222,7 +151,7 @@ export default function BillingPlanPage() {
     <Page
       narrowWidth
       title="Subscription & Billing"
-      subtitle="Official Shopify Billing API recurring charge management"
+      subtitle="Shopify Managed App Pricing — $29.00/month with 7-day free trial"
     >
       <BlockStack gap="500">
         {paywallTriggered && !isSubscribed && (
@@ -232,37 +161,16 @@ export default function BillingPlanPage() {
           >
             <p>
               Start your <strong>7-day free trial</strong> of{" "}
-              <strong>DisputeShield Pro ($29.00/month)</strong> via Shopify
-              Billing to unlock 1-click AI Chargeback Rebuttal PDFs, live order
-              tracking sync, and the Repeat Refunder Watchlist.
+              <strong>DisputeShield Pro ($29.00/month)</strong> to unlock
+              1-click AI Chargeback Rebuttal PDFs, live order tracking sync, and
+              the Repeat Refunder Watchlist.
             </p>
           </Banner>
         )}
 
         {actionData?.message && (
-          <Banner
-            title={
-              actionData.ok
-                ? "Billing Status Updated"
-                : "Shopify Billing Notice"
-            }
-            tone={actionData.ok ? "info" : "warning"}
-          >
-            <BlockStack gap="300">
-              <p>{actionData.message}</p>
-              {actionData.canActivateDevTrial && (
-                <Form method="post">
-                  <input
-                    type="hidden"
-                    name="intent"
-                    value="activate_dev_trial"
-                  />
-                  <Button submit variant="primary" loading={isBusy}>
-                    Activate 7-Day Dev Store Free Trial
-                  </Button>
-                </Form>
-              )}
-            </BlockStack>
+          <Banner title="Billing Status Updated" tone="info">
+            <p>{actionData.message}</p>
           </Banner>
         )}
 
@@ -276,16 +184,18 @@ export default function BillingPlanPage() {
                     <Text as="h2" variant="headingLg">
                       {plan.name}
                     </Text>
-                    {isTestCharge && (
-                      <Badge tone="info">Test Charge Mode</Badge>
+                    {isPartnerDevStore && (
+                      <Badge tone="info">Development Store</Badge>
                     )}
                   </InlineStack>
                   <Badge tone={isSubscribed ? "success" : "critical"}>
-                    {plan.status === "TRIALING"
-                      ? "7-Day Free Trial Active"
-                      : plan.status === "ACTIVE"
-                        ? "Active Subscription"
-                        : "Unsubscribed"}
+                    {hasShopifyBillingSub
+                      ? "Active Shopify Subscription"
+                      : plan.status === "TRIALING"
+                        ? "7-Day Free Trial Active"
+                        : plan.status === "ACTIVE"
+                          ? "Active Subscription"
+                          : "Unsubscribed — Paywall Locked"}
                   </Badge>
                 </InlineStack>
 
@@ -294,8 +204,8 @@ export default function BillingPlanPage() {
                     ${plan.priceUsd}.00
                   </Text>
                   <Text as="span" variant="bodyMd" tone="subdued">
-                    USD / every 30 days • Includes {plan.trialDays}-day free
-                    trial (winning just 1 dispute saves $100–$300+)
+                    USD / month • Includes {plan.trialDays}-day free trial
+                    (winning just 1 dispute saves $100–$300+)
                   </Text>
                 </InlineStack>
 
@@ -324,8 +234,8 @@ export default function BillingPlanPage() {
                       Watchlist with Signature-on-Delivery alerts
                     </List.Item>
                     <List.Item>
-                      Custom Store Refund Policy URL &amp; Carrier Chain-of-Custody
-                      exhibit injection
+                      Custom Store Refund Policy URL &amp; Carrier
+                      Chain-of-Custody exhibit injection
                     </List.Item>
                   </List>
                 </BlockStack>
@@ -338,7 +248,7 @@ export default function BillingPlanPage() {
                   <InlineGrid columns={{ xs: 1, sm: 2 }} gap="200">
                     <BlockStack gap="050">
                       <Text as="span" variant="bodySm" tone="subdued">
-                        Connected Store
+                        Connected Shopify Store
                       </Text>
                       <Text as="span" variant="bodyMd" fontWeight="semibold">
                         {shop}
@@ -346,10 +256,10 @@ export default function BillingPlanPage() {
                     </BlockStack>
                     <BlockStack gap="050">
                       <Text as="span" variant="bodySm" tone="subdued">
-                        Billing Charge Reference
+                        Shopify Subscription Reference
                       </Text>
                       <Text as="span" variant="bodySm">
-                        {plan.chargeId || "Pending merchant approval"}
+                        {plan.chargeId || "Managed via Shopify Admin Billing"}
                       </Text>
                     </BlockStack>
                   </InlineGrid>
@@ -381,52 +291,48 @@ export default function BillingPlanPage() {
                   blockAlign="center"
                   gap="300"
                 >
-                  {!isSubscribed ? (
-                    <Form method="post">
-                      <input
-                        type="hidden"
-                        name="intent"
-                        value="start_subscription"
-                      />
+                  <InlineStack gap="200">
+                    {!isDemoMode && (
                       <Button
-                        submit
                         variant="primary"
-                        size="large"
-                        loading={isBusy}
+                        url={managedPricingUrl}
+                        target="_top"
                       >
-                        Approve $29.00/mo Plan (Start 7-Day Free Trial)
+                        Manage Plan in Shopify Billing
                       </Button>
-                    </Form>
-                  ) : (
-                    <InlineStack gap="300" blockAlign="center">
-                      {!isDemoMode && !hasShopifyBillingSub && (
-                        <Form method="post">
-                          <input
-                            type="hidden"
-                            name="intent"
-                            value="start_subscription"
-                          />
-                          <Button submit variant="primary" loading={isBusy}>
-                            Approve $29.00/mo via Shopify Billing (7-Day Free
-                            Trial)
-                          </Button>
-                        </Form>
-                      )}
-                      <Text as="span" variant="bodySm" tone="success">
-                        Full access to all DisputeShield Pro defense features
-                        enabled.
-                      </Text>
+                    )}
+
+                    {!isSubscribed && (
                       <Form method="post">
                         <input
                           type="hidden"
                           name="intent"
-                          value="cancel_subscription"
+                          value="start_subscription"
                         />
-                        <Button submit tone="critical" loading={isBusy}>
-                          Cancel Subscription
+                        <Button
+                          submit
+                          variant={isDemoMode ? "primary" : "secondary"}
+                          loading={isBusy}
+                        >
+                          Start 7-Day Free Trial
                         </Button>
                       </Form>
-                    </InlineStack>
+                    )}
+                  </InlineStack>
+
+                  {isSubscribed && (
+                    <Form method="post">
+                      <input
+                        type="hidden"
+                        name="intent"
+                        value="cancel_subscription"
+                      />
+                      <Button submit tone="critical" loading={isBusy}>
+                        {isDemoMode
+                          ? "Cancel Plan (Test Paywall Redirect)"
+                          : "Deactivate Trial"}
+                      </Button>
+                    </Form>
                   )}
                 </InlineStack>
               </BlockStack>

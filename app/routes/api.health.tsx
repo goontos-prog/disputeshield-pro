@@ -5,11 +5,12 @@ import {
   cleanEnv,
   configuredApiKey,
   configuredApiSecret,
+  DEFAULT_PUBLIC_CLIENT_ID,
   resolvedAppUrl,
 } from "~/shopify.server";
 import { enforceShopifyIframeHeaders } from "~/utils/iframe-headers.server";
 
-// 민감 시크릿 노출 없이 Render 배포 상태, DB 연결, API Key/Gemini 설정 여부를 확인하는 공개 진단 엔드포인트
+// 심사 제출 직전 ok: true (DB 연결 + 시크릿 설정 + 공개 Client ID 일치 + 만료형 토큰 활성화)를 즉시 검증하는 헬스체크 라우트
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   let dbConnected = false;
   let dbError: string | null = null;
@@ -23,24 +24,25 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   }
 
   const headers = enforceShopifyIframeHeaders(new Headers(), request.url);
+  const apiKeyMatchesApp = configuredApiKey === DEFAULT_PUBLIC_CLIENT_ID;
+  const apiSecretConfigured =
+    configuredApiSecret !== "disputeshield_dev_api_secret_32chars_min" &&
+    configuredApiSecret.length > 8;
 
   return json(
     {
-      ok: dbConnected,
+      ok: dbConnected && apiSecretConfigured && apiKeyMatchesApp,
       service: "DisputeShield Automated Chargeback Defense",
-      version: "1.0.0-production",
+      version: "1.0.8-expiring-tokens-managed-pricing",
       timestamp: new Date().toISOString(),
       config: {
         resolvedAppUrl,
         requestOrigin: new URL(request.url).origin,
         demoMode: cleanEnv(process.env.DEMO_MODE) === "true",
-        apiKeyConfigured:
-          configuredApiKey !== "disputeshield_dev_api_key" &&
-          configuredApiKey.length > 8,
+        expiringOfflineTokens: true,
+        apiKeyMatchesApp,
         apiKeyPrefix: `${configuredApiKey.slice(0, 6)}...`,
-        apiSecretConfigured:
-          configuredApiSecret !== "disputeshield_dev_api_secret_32chars_min" &&
-          configuredApiSecret.length > 8,
+        apiSecretConfigured,
         geminiConfigured: Boolean(cleanEnv(process.env.GEMINI_API_KEY)),
         dbConnected,
         dbError,

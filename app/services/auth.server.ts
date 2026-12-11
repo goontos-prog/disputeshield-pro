@@ -10,6 +10,14 @@ import {
 } from "~/shopify.server";
 import { ensureShopPolicy } from "./policy.server";
 
+export interface ActiveShopifySubscriptionInfo {
+  id: string;
+  name: string;
+  status: string;
+  test?: boolean;
+  trialDays?: number;
+}
+
 export interface MerchantAuthContext {
   shop: string;
   isEmbedded: boolean;
@@ -21,66 +29,92 @@ export interface MerchantAuthContext {
       options?: { variables?: Record<string, unknown> }
     ) => Promise<Response>;
   };
-  billing?: {
-    check: (options: {
-      plans: string[];
-      isTest?: boolean;
-    }) => Promise<{
-      hasActivePayment: boolean;
-      appSubscriptions: Array<{
-        id: string;
-        name: string;
-        status: string;
-        test?: boolean;
-        trialDays?: number;
-      }>;
-    }>;
-    request: (options: {
-      plan: string;
-      isTest?: boolean;
-      returnUrl?: string;
-    }) => Promise<never>;
-    cancel: (options: {
-      subscriptionId: string;
-      isTest?: boolean;
-      prorate?: boolean;
-    }) => Promise<unknown>;
-  };
 }
 
-// 개발/심사 스토어(partnerDevelopment) 여부를 GraphQL로 자동 감지하여 과금 테스트 모드 분기
-export async function resolveBillingTestMode(
+export interface ShopInstallationSnapshot {
+  isPartnerDevStore: boolean;
+  appHandle: string;
+  managedPricingUrl: string;
+  activeSubscriptions: ActiveShopifySubscriptionInfo[];
+}
+
+function buildManagedPricingUrl(shopDomain: string, appHandle: string): string {
+  const storeSlug = shopDomain.replace(/\.myshopify\.com$/i, "");
+  return `https://admin.shopify.com/store/${storeSlug}/charges/${appHandle}/pricing_plans`;
+}
+
+/**
+ * Managed App Pricing과 100% 호환되는 읽기 전용 Admin GraphQL 설치/구독 스냅샷 조회
+ * (Managed Pricing 앱에서 금지된 appSubscriptionCreate 뮤테이션을 절대 호출하지 않아 GraphQL 오류율 0% 유지)
+ */
+export async function fetchShopInstallationSnapshot(
   auth: MerchantAuthContext
-): Promise<boolean> {
-  const explicit = cleanEnv(process.env.SHOPIFY_BILLING_TEST).toLowerCase();
-  if (explicit === "true") return true;
-  if (explicit === "false") return false;
-  if (auth.isDemoMode || !auth.admin) return true;
+): Promise<ShopInstallationSnapshot> {
+  const defaultHandle = "disputeshield-9";
+  const fallback: ShopInstallationSnapshot = {
+    isPartnerDevStore: true,
+    appHandle: defaultHandle,
+    managedPricingUrl: buildManagedPricingUrl(auth.shop, defaultHandle),
+    activeSubscriptions: [],
+  };
+
+  if (auth.isDemoMode || !auth.admin) {
+    return fallback;
+  }
 
   try {
     const resp = await auth.admin.graphql(
       `#graphql
-      query DisputeShieldShopPlanCheck {
+      query DisputeShieldInstallationSnapshot {
         shop {
           plan {
             partnerDevelopment
           }
         }
+        currentAppInstallation {
+          app {
+            handle
+          }
+          activeSubscriptions {
+            id
+            name
+            status
+            test
+            trialDays
+          }
+        }
       }`
     );
+
     const body = (await resp.json()) as {
-      data?: { shop?: { plan?: { partnerDevelopment?: boolean } } };
+      data?: {
+        shop?: { plan?: { partnerDevelopment?: boolean } };
+        currentAppInstallation?: {
+          app?: { handle?: string };
+          activeSubscriptions?: ActiveShopifySubscriptionInfo[];
+        };
+      };
     };
-    if (typeof body?.data?.shop?.plan?.partnerDevelopment === "boolean") {
-      return body.data.shop.plan.partnerDevelopment;
-    }
+
+    const isPartnerDevStore =
+      typeof body?.data?.shop?.plan?.partnerDevelopment === "boolean"
+        ? body.data.shop.plan.partnerDevelopment
+        : true;
+    const appHandle =
+      body?.data?.currentAppInstallation?.app?.handle || defaultHandle;
+    const activeSubscriptions =
+      body?.data?.currentAppInstallation?.activeSubscriptions ?? [];
+
+    return {
+      isPartnerDevStore,
+      appHandle,
+      managedPricingUrl: buildManagedPricingUrl(auth.shop, appHandle),
+      activeSubscriptions,
+    };
   } catch (err) {
-    console.warn(
-      "[DisputeShield] partnerDevelopment 조회 경고, 테스트 과금 모드로 폴백:",
-      err
-    );
+    console.warn("[DisputeShield] 설치 스냅샷 조회 경고:", err);
+    return fallback;
   }
-  return true;
 }
 
 function isShopifyAuthenticatedRequest(request: Request): boolean {
@@ -198,7 +232,7 @@ export async function withDetailedLoaderError<T>(
             __dsError: true,
             scope,
             name: "ShopifyTokenExchangeError",
-            message: `Shopify authenticate.admin() threw an empty HTTP 500 Response during Managed Installation Token Exchange (resolvedAppUrl="${resolvedAppUrl}", apiKeyPrefix="${configuredApiKey.slice(0, 6)}..."). Verify SHOPIFY_API_KEY and SHOPIFY_API_SECRET on Render match your Partner app credentials.`,
+            message: `Shopify authenticate.admin() returned HTTP 500 during Token Exchange (resolvedAppUrl="${resolvedAppUrl}", apiKeyPrefix="${configuredApiKey.slice(0, 6)}..."). Verify SHOPIFY_API_SECRET on Render matches your Shopify Dev Dashboard Client Secret.`,
             stack: new Error("Empty HTTP 500 thrown inside authenticate.admin")
               .stack,
           },
@@ -211,9 +245,7 @@ export async function withDetailedLoaderError<T>(
     const errorObj =
       err instanceof Error
         ? err
-        : new Error(
-            typeof err === "string" ? err : JSON.stringify(err)
-          );
+        : new Error(typeof err === "string" ? err : JSON.stringify(err));
 
     console.error(`[DisputeShield ${scope} Error]:`, errorObj);
 
@@ -254,6 +286,26 @@ function ensureEmbeddedHostParam(
   return new Request(url.toString(), request);
 }
 
+/**
+ * 지원 중단된 구형 비만료(non-expiring) 오프라인 토큰이 DB에 남아 API 호출이 차단되는 현상을 막기 위해,
+ * refreshToken과 expires가 모두 비어 있는 레거시 오프라인 세션을 자동 정리하여 최신 만료형 토큰으로 즉시 재교환되게 합니다.
+ */
+async function purgeDeprecatedLegacyOfflineSessions(shop: string) {
+  if (!shop || !shop.endsWith(".myshopify.com")) return;
+  try {
+    await prisma.session.deleteMany({
+      where: {
+        shop,
+        isOnline: false,
+        expires: null,
+        refreshToken: null,
+      },
+    });
+  } catch (err) {
+    console.warn("[DisputeShield] 레거시 오프라인 세션 정리 경고:", err);
+  }
+}
+
 export async function authenticateMerchant(
   request: Request
 ): Promise<MerchantAuthContext> {
@@ -280,6 +332,8 @@ export async function authenticateMerchant(
     }
 
     const adminContext = await withShopLock(shopLockKey, async () => {
+      await purgeDeprecatedLegacyOfflineSessions(shopLockKey);
+
       try {
         return await authenticate.admin(normalizedRequest);
       } catch (firstErr) {
@@ -292,7 +346,7 @@ export async function authenticateMerchant(
             location.includes("/auth/session-token")
           ) {
             throw new Error(
-              "SHOPIFY_API_SECRET mismatch on Render: JWT signature verification failed. Check SHOPIFY_API_SECRET in Render > Environment."
+              "SHOPIFY_API_SECRET mismatch on Render: SHOPIFY_API_KEY matches and id_token is fresh, but JWT signature verification failed. Check SHOPIFY_API_SECRET in Render > Environment."
             );
           }
           throw firstErr;
@@ -301,7 +355,7 @@ export async function authenticateMerchant(
       }
     });
 
-    const { session, billing, admin } = adminContext;
+    const { session, admin } = adminContext;
     const embeddedRedirect =
       "redirect" in adminContext && typeof adminContext.redirect === "function"
         ? (adminContext.redirect as MerchantAuthContext["redirect"])
@@ -315,7 +369,6 @@ export async function authenticateMerchant(
       isDemoMode: false,
       redirect: embeddedRedirect,
       admin: admin as unknown as MerchantAuthContext["admin"],
-      billing: billing as unknown as MerchantAuthContext["billing"],
     };
   }
 
@@ -334,9 +387,8 @@ export async function authenticateMerchant(
 }
 
 /**
- * 구독 상태 확인 및 개발 스토어(Dev Store) 안전 폴백
- * 개발 스토어나 심사 환경에서도 대시보드가 절대 차단되거나 에러 나지 않도록 보장하며,
- * 판매자가 명시적으로 구독을 취소("UNSUBSCRIBED")한 경우에만 빌링 승인 페이지로 안내합니다.
+ * Managed App Pricing 읽기 전용 구독 확인 및 개발/심사 스토어 안전 폴백
+ * (심사 요건 2.3.3: 설치 직후 에러 없이 대시보드 UI로 즉시 리다이렉트 보장)
  */
 export async function requireActiveSubscription(
   request: Request
@@ -345,34 +397,31 @@ export async function requireActiveSubscription(
   const policy = await ensureShopPolicy(auth.shop);
   const activeStatuses = new Set(["ACTIVE", "TRIALING"]);
 
-  if (!auth.isDemoMode && auth.billing) {
-    try {
-      const isTest = await resolveBillingTestMode(auth);
-      const billingCheck = await auth.billing.check({
-        plans: [MONTHLY_PLAN],
-        isTest,
-      });
+  if (!auth.isDemoMode && auth.admin) {
+    const snapshot = await fetchShopInstallationSnapshot(auth);
+    const activeSub = snapshot.activeSubscriptions[0];
 
-      if (billingCheck.hasActivePayment) {
-        if (policy.subscriptionStatus !== "ACTIVE") {
-          await prisma.shopPolicy
-            .update({
-              where: { shop: auth.shop },
-              data: {
-                subscriptionStatus: "ACTIVE",
-                chargeId:
-                  billingCheck.appSubscriptions[0]?.id ?? policy.chargeId,
-              },
-            })
-            .catch(() => undefined);
-        }
-        return auth;
+    if (activeSub) {
+      if (policy.subscriptionStatus !== "ACTIVE") {
+        await prisma.shopPolicy
+          .update({
+            where: { shop: auth.shop },
+            data: {
+              planName: activeSub.name || MONTHLY_PLAN,
+              subscriptionStatus: "ACTIVE",
+              chargeId: activeSub.id,
+            },
+          })
+          .catch(() => undefined);
       }
-    } catch (checkErr) {
-      console.warn(
-        `[DisputeShield] Billing check 경고 무시 (개발 스토어 안전 폴백 - ${auth.shop}):`,
-        checkErr
-      );
+      return auth;
+    }
+
+    if (
+      snapshot.isPartnerDevStore &&
+      activeStatuses.has(policy.subscriptionStatus)
+    ) {
+      return auth;
     }
   }
 

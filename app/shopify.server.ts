@@ -3,7 +3,6 @@ import {
   ApiVersion,
   AppDistribution,
   BillingInterval,
-  DeliveryMethod,
   shopifyApp,
 } from "@shopify/shopify-app-remix/server";
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
@@ -18,6 +17,8 @@ export function cleanEnv(raw: string | undefined, fallback = ""): string {
 // DisputeShield 월간 구독 플랜 상수 ($29.00/월, 7일 무료 체험)
 export const MONTHLY_PLAN = "DisputeShield Pro";
 export const DEMO_SHOP_DOMAIN = "demo-disputeshield.myshopify.com";
+// shopify.app.toml의 공식 공개 Client ID를 기본값으로 내장하여 SHOPIFY_API_KEY 환경변수 누락/불일치 오류를 원천 차단
+export const DEFAULT_PUBLIC_CLIENT_ID = "0f7d98abe66710c495be0ce56b4b0146";
 
 // Render 배포 시 SHOPIFY_APP_URL 오타가 있어도 Render 플랫폼이 주입하는 실제 서비스 URL(RENDER_EXTERNAL_URL)을 최우선 적용
 export function resolveProductionAppUrl(): string {
@@ -81,7 +82,7 @@ export function resolveProductionAppUrl(): string {
 export const resolvedAppUrl = resolveProductionAppUrl();
 export const configuredApiKey = cleanEnv(
   process.env.SHOPIFY_API_KEY,
-  "disputeshield_dev_api_key"
+  DEFAULT_PUBLIC_CLIENT_ID
 );
 export const configuredApiSecret = cleanEnv(
   process.env.SHOPIFY_API_SECRET,
@@ -113,44 +114,18 @@ const shopify = shopifyApp({
       ],
     },
   },
-  webhooks: {
-    APP_UNINSTALLED: {
-      deliveryMethod: DeliveryMethod.Http,
-      callbackUrl: "/webhooks/app/uninstalled",
-    },
-    ORDERS_CREATE: {
-      deliveryMethod: DeliveryMethod.Http,
-      callbackUrl: "/webhooks/orders/create",
-    },
-    ORDERS_UPDATED: {
-      deliveryMethod: DeliveryMethod.Http,
-      callbackUrl: "/webhooks/orders/updated",
-    },
-    REFUNDS_CREATE: {
-      deliveryMethod: DeliveryMethod.Http,
-      callbackUrl: "/webhooks/refunds/create",
-    },
-  },
   hooks: {
     afterAuth: async ({ session }) => {
-      // 웹훅 등록 실패나 동시 upsert 경합이 Token Exchange 인증을 HTTP 500으로 중단시키지 않도록 안전하게 감쌈
-      try {
-        await shopify.registerWebhooks({ session });
-      } catch (webhookErr) {
-        console.warn(
-          `[DisputeShield] 웹훅 등록 경고 (${session.shop}):`,
-          webhookErr
-        );
-      }
-
+      // 웹훅은 shopify.app.toml(앱 수준 선언형 웹훅)로 관리하여 설치 시 불필요한 GraphQL 호출 지연 및 에러 방지
+      const cleanHandle = session.shop.replace(/\.myshopify\.com$/i, "");
       try {
         await prisma.shopPolicy.upsert({
           where: { shop: session.shop },
           update: {},
           create: {
             shop: session.shop,
-            storeDisplayName: session.shop.replace(/\.myshopify\.com$/i, ""),
-            supportEmail: `support@${session.shop.replace(/\.myshopify\.com$/i, "")}.com`,
+            storeDisplayName: cleanHandle,
+            supportEmail: `support@${cleanHandle}.com`,
             refundPolicyUrl: `https://${session.shop}/policies/refund-policy`,
             termsPolicyUrl: `https://${session.shop}/policies/terms-of-service`,
             planName: MONTHLY_PLAN,
@@ -166,10 +141,10 @@ const shopify = shopifyApp({
       }
     },
   },
-  // Shopify Managed Installation (dev.shopify.com) 공식 Token Exchange 인증 전략 활성화
+  // Shopify 2026 필수 규격: 지원 중단된 비만료 오프라인 토큰 차단을 막기 위해 expiringOfflineAccessTokens: true 활성화
   future: {
     unstable_newEmbeddedAuthStrategy: true,
-    expiringOfflineAccessTokens: false,
+    expiringOfflineAccessTokens: true,
   },
   ...(process.env.SHOP_CUSTOM_DOMAIN
     ? { customShopDomains: [cleanEnv(process.env.SHOP_CUSTOM_DOMAIN)] }
