@@ -125,7 +125,21 @@ function isShopifyAuthenticatedRequest(request: Request): boolean {
     url.searchParams.has("embedded") ||
     (url.searchParams.has("shop") && url.searchParams.has("host"));
   const hasBearer = Boolean(request.headers.get("authorization"));
-  return hasShopifyParams || hasBearer;
+
+  let hasEmbeddedReferer = false;
+  const referer = request.headers.get("referer") || "";
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      if (refUrl.origin === url.origin && refUrl.searchParams.has("shop")) {
+        hasEmbeddedReferer = true;
+      }
+    } catch {
+      hasEmbeddedReferer = false;
+    }
+  }
+
+  return hasShopifyParams || hasBearer || hasEmbeddedReferer;
 }
 
 function createPreservingRedirect(request: Request) {
@@ -262,26 +276,50 @@ export async function withDetailedLoaderError<T>(
   }
 }
 
-// 임베디드 요청에 shop은 있으나 host가 누락된 경우 base64 host 자동 보완
-function ensureEmbeddedHostParam(
+// 임베디드 요청(사이드바 NavMenu 이동 포함)에 shop/host가 누락된 경우 동일 출처 Referer 또는 base64 host로 자동 복원하여 /auth/login 튕김 원천 방지
+export function ensureEmbeddedHostParam(
   request: Request,
   fallbackShop?: string
 ): Request {
   const url = new URL(request.url);
-  if (url.searchParams.get("host")) {
-    return request;
+  let refererShop = "";
+  let refererHost = "";
+
+  const referer = request.headers.get("referer") || "";
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      if (refUrl.origin === url.origin) {
+        refererShop = refUrl.searchParams.get("shop") || "";
+        refererHost = refUrl.searchParams.get("host") || "";
+      }
+    } catch {
+      // 잘못된 Referer 형식 무시
+    }
   }
 
-  const shop = url.searchParams.get("shop") || fallbackShop || "";
+  const shop =
+    url.searchParams.get("shop") || fallbackShop || refererShop || "";
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*\.myshopify\.com$/i.test(shop)) {
     return request;
   }
 
+  let mutated = false;
   if (!url.searchParams.get("shop")) {
     url.searchParams.set("shop", shop);
+    mutated = true;
   }
-  const encodedHost = Buffer.from(`${shop}/admin`, "utf8").toString("base64");
-  url.searchParams.set("host", encodedHost);
+
+  if (!url.searchParams.get("host")) {
+    const encodedHost =
+      refererHost || Buffer.from(`${shop}/admin`, "utf8").toString("base64");
+    url.searchParams.set("host", encodedHost);
+    mutated = true;
+  }
+
+  if (!mutated) {
+    return request;
+  }
 
   return new Request(url.toString(), request);
 }
@@ -312,14 +350,16 @@ export async function authenticateMerchant(
   const demoModeEnabled = cleanEnv(process.env.DEMO_MODE) === "true";
 
   if (!demoModeEnabled || isShopifyAuthenticatedRequest(request)) {
-    const url = new URL(request.url);
     const tokenInfo = inspectIncomingSessionToken(request);
-    const shopLockKey =
-      tokenInfo.destShop || url.searchParams.get("shop") || "default-shop";
     const normalizedRequest = ensureEmbeddedHostParam(
       request,
       tokenInfo.destShop
     );
+    const normalizedUrl = new URL(normalizedRequest.url);
+    const shopLockKey =
+      tokenInfo.destShop ||
+      normalizedUrl.searchParams.get("shop") ||
+      "default-shop";
 
     if (
       tokenInfo.hasToken &&

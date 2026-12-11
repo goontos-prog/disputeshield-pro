@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DisputeCase, ShopPolicy } from "@prisma/client";
+import { ensureEmbeddedHostParam } from "~/services/auth.server";
 import { buildStructuredRebuttalFallback } from "~/services/evidence-generator.server";
 import {
   buildDisputeEvidencePdfBytes,
@@ -27,6 +28,18 @@ describe("DisputeShield Core Defense, PDF & Compliance Engine", () => {
     expect(cleanEnv(undefined, "read_orders")).toBe("read_orders");
     expect(DEFAULT_PUBLIC_CLIENT_ID).toBe("0f7d98abe66710c495be0ce56b4b0146");
     expect(configuredApiKey).toBe(DEFAULT_PUBLIC_CLIENT_ID);
+
+    const navReq = new Request("https://disputeshield-pro.onrender.com/app/billing", {
+      headers: {
+        referer:
+          "https://disputeshield-pro.onrender.com/app?embedded=1&shop=acme-gear.myshopify.com&host=YWNtZS1nZWFyLm15c2hvcGlmeS5jb20vYWRtaW4=",
+      },
+    });
+    const recovered = new URL(ensureEmbeddedHostParam(navReq).url);
+    expect(recovered.searchParams.get("shop")).toBe("acme-gear.myshopify.com");
+    expect(recovered.searchParams.get("host")).toBe(
+      "YWNtZS1nZWFyLm15c2hvcGlmeS5jb20vYWRtaW4="
+    );
   });
 
   it("removes X-Frame-Options and enforces Shopify Admin iframe CSP header", () => {

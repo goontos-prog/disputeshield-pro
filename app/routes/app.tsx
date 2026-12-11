@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import type { HeadersFunction, LoaderFunctionArgs } from "@remix-run/node";
 import { json } from "@remix-run/node";
 import {
@@ -76,6 +77,22 @@ export default function EmbeddedAppLayout() {
   } = useLoaderData<typeof loader>();
   const location = useLocation();
   const navigate = useNavigate();
+
+  // Shopify Admin 좌측 사이드바 NavMenu 클릭 시 shop/host/embedded 쿼리 파라미터를 보존하여 /auth/login 튕김 원천 차단
+  useEffect(() => {
+    const handleShopifyNav = (event: Event) => {
+      const rawHref = (event.target as HTMLElement | null)?.getAttribute("href");
+      if (rawHref && rawHref.startsWith("/")) {
+        event.stopImmediatePropagation();
+        navigate(preserveEmbeddedSearch(rawHref, location.search));
+      }
+    };
+
+    window.addEventListener("shopify:navigate", handleShopifyNav, true);
+    return () => {
+      window.removeEventListener("shopify:navigate", handleShopifyNav, true);
+    };
+  }, [navigate, location.search]);
 
   const tabs = [
     {
