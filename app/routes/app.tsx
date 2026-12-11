@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import type { HeadersFunction, LoaderFunctionArgs } from "@remix-run/node";
 import { json } from "@remix-run/node";
 import {
@@ -55,8 +55,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   });
 };
 
-// App Bridge v4가 history.replaceState로 window.location.search를 비운 뒤에도
-// sessionStorage 또는 초기 로더 컨텍스트에서 shop/host/embedded를 복원하여 항상 안전한 경로를 생성합니다.
 export function preserveEmbeddedSearch(
   targetPath: string,
   currentSearch: string,
@@ -117,8 +115,6 @@ export default function EmbeddedAppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // App Bridge가 URL 쿼리를 정리하기 전/후에 상관없이 shop과 host를 sessionStorage에 유지하고
-  // 좌측 Shopify Admin 사이드바(NavMenu) 클릭 시 shop/host/embedded를 포함한 클라이언트 라우팅 수행
   useEffect(() => {
     if (isEmbedded && shop) {
       try {
@@ -130,26 +126,50 @@ export default function EmbeddedAppLayout() {
         // 스토리지 비활성 환경 무시
       }
     }
+  }, [isEmbedded, shop, host]);
 
-    const handleShopifyNav = (event: Event) => {
-      const rawHref = (event.target as HTMLElement | null)?.getAttribute("href");
-      if (rawHref && rawHref.startsWith("/")) {
-        event.stopImmediatePropagation();
-        navigate(
-          preserveEmbeddedSearch(rawHref, location.search, {
-            shop,
-            host,
-            ...(isEmbedded ? { embedded: "1" } : {}),
-          })
-        );
+  // App Bridge v4에서 최신 서명된 id_token을 즉시 발급받아 클라이언트 라우팅 쿼리에 첨부함으로써
+  // /auth/session-token 바운스 리다이렉트 없이 모든 서브 라우트(/app/risk, /app/settings, /app/billing)를 단번에 로드합니다.
+  const navigateWithSessionToken = useCallback(
+    async (targetPath: string) => {
+      let freshToken = "";
+      if (isEmbedded && typeof window !== "undefined") {
+        try {
+          const win = window as unknown as {
+            shopify?: { idToken?: () => Promise<string> };
+          };
+          if (typeof win.shopify?.idToken === "function") {
+            freshToken = await Promise.race([
+              win.shopify.idToken(),
+              new Promise<string>((resolve) =>
+                setTimeout(() => resolve(""), 1200)
+              ),
+            ]);
+          }
+        } catch {
+          freshToken = "";
+        }
       }
-    };
 
-    window.addEventListener("shopify:navigate", handleShopifyNav, true);
-    return () => {
-      window.removeEventListener("shopify:navigate", handleShopifyNav, true);
-    };
-  }, [isEmbedded, shop, host, navigate, location.search]);
+      navigate(
+        preserveEmbeddedSearch(targetPath, location.search, {
+          shop,
+          host,
+          ...(isEmbedded ? { embedded: "1" } : {}),
+          ...(freshToken ? { id_token: freshToken } : {}),
+        })
+      );
+    },
+    [isEmbedded, shop, host, location.search, navigate]
+  );
+
+  const handleNavMenuClick = (
+    event: React.MouseEvent<HTMLAnchorElement>,
+    targetPath: string
+  ) => {
+    event.preventDefault();
+    void navigateWithSessionToken(targetPath);
+  };
 
   const tabs = [
     {
@@ -185,28 +205,13 @@ export default function EmbeddedAppLayout() {
   const isSubscribed =
     subscriptionStatus === "ACTIVE" || subscriptionStatus === "TRIALING";
 
-  const handleNavMenuClick = (
-    event: React.MouseEvent<HTMLAnchorElement>,
-    targetPath: string
-  ) => {
-    event.preventDefault();
-    navigate(
-      preserveEmbeddedSearch(targetPath, location.search, {
-        shop,
-        host,
-        ...(isEmbedded ? { embedded: "1" } : {}),
-      })
-    );
-  };
-
-  // App Bridge v4 스크립트는 root.tsx의 <head> 최상단에서 단일 동기 로드되므로 중복 <script> 삽입을 막기 위해 isEmbeddedApp={false} 전달
   return (
     <AppProvider
-      isEmbeddedApp={false}
+      isEmbeddedApp={isEmbedded}
       apiKey={apiKey}
       i18n={polarisTranslations}
     >
-      {/* Shopify Admin 좌측 사이드바 네비게이션 메뉴: App Bridge v4 s.click() 호출 시 shop/host/embedded를 보존하여 SPA 전환 */}
+      {/* Shopify Admin 좌측 사이드바 네비게이션 메뉴 */}
       {isEmbedded && (
         <NavMenu>
           <a
@@ -269,15 +274,9 @@ export default function EmbeddedAppLayout() {
               <Tabs
                 tabs={tabs}
                 selected={selectedTabIndex}
-                onSelect={(idx) =>
-                  navigate(
-                    preserveEmbeddedSearch(tabs[idx].path, location.search, {
-                      shop,
-                      host,
-                      ...(isEmbedded ? { embedded: "1" } : {}),
-                    })
-                  )
-                }
+                onSelect={(idx) => {
+                  void navigateWithSessionToken(tabs[idx].path);
+                }}
               />
             </Box>
           </div>

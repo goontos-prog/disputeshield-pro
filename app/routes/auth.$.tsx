@@ -1,4 +1,7 @@
+import { useEffect } from "react";
 import type { LoaderFunctionArgs } from "@remix-run/node";
+import { json } from "@remix-run/node";
+import { useLoaderData } from "@remix-run/react";
 import {
   ensureEmbeddedHostParam,
   withDetailedLoaderError,
@@ -10,7 +13,6 @@ import {
 } from "~/shopify.server";
 import { enforceShopifyIframeHeaders } from "~/utils/iframe-headers.server";
 
-// shopify-reload 파라미터나 현재 요청 URL에서 shop 및 host 값을 추출하는 헬퍼
 function extractShopAndHostForBounce(requestUrl: string): {
   shop: string;
   host: string;
@@ -57,8 +59,6 @@ function buildVisibleAppBridgeHtml(
   const jsSafeShop = JSON.stringify(extractedShop);
   const jsSafeHost = JSON.stringify(extractedHost);
 
-  // App Bridge v4 스크립트가 실행되기 직전에 window.location.search에 shop과 host가 반드시 존재하도록 동기 복원하여
-  // "App Bridge Next: missing required configuration fields: shop" 에러를 원천 차단합니다.
   const preAppBridgeConfigFixScript = `<script>
     (function() {
       try {
@@ -129,17 +129,6 @@ function buildVisibleAppBridgeHtml(
       font-size: 13px;
       font-weight: 600;
     }
-    .diag {
-      display: none;
-      margin-top: 16px;
-      padding: 12px;
-      background: #fff5ea;
-      border: 1px solid #ffd79d;
-      border-radius: 8px;
-      font-size: 12px;
-      line-height: 1.6;
-    }
-    code { background: #f6f6f7; padding: 2px 5px; border-radius: 4px; }
   </style>
 </head>
 <body>
@@ -151,33 +140,36 @@ function buildVisibleAppBridgeHtml(
         ? `<p><a class="btn" href="${escapedExitHref}" target="_top">Continue to Confirmation &rarr;</a></p>`
         : ""
     }
-    <div id="ds-diag" class="diag">
-      <strong>App Bridge Session Diagnostics:</strong>
-      <ul style="margin: 6px 0 0 18px; padding: 0;">
-        <li>Resolved App URL: <code>${resolvedAppUrl}</code></li>
-        <li>API Key prefix: <code>${configuredApiKey.slice(0, 8)}...</code></li>
-        ${
-          escapedReload
-            ? `<li>Reload target: <code>${escapedReload.slice(0, 90)}...</code></li>`
-            : ""
-        }
-      </ul>
-    </div>
+    ${
+      escapedReload
+        ? `<p class="sub" style="font-size:12px;">Redirecting to requested page...</p>`
+        : ""
+    }
   </div>
-  <script>
-    setTimeout(function() {
-      var el = document.getElementById("ds-diag");
-      if (el) el.style.display = "block";
-    }, 2500);
-  </script>
 </body>
 </html>`;
 }
 
-// 순수 리소스 라우트: default 컴포넌트와 ErrorBoundary를 선언하지 않아 App Bridge 스크립트와 React 하이드레이션 충돌 방지
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("AuthRoute", async () => {
-    const { shop: bounceShop } = extractShopAndHostForBounce(request.url);
+    const reqUrl = new URL(request.url);
+    const isRemixClientDataFetch = reqUrl.searchParams.has("_data");
+    const { shop: bounceShop, host: bounceHost } = extractShopAndHostForBounce(
+      request.url
+    );
+
+    // Remix SPA 클라이언트 라우터가 X-Remix-Redirect를 통해 /auth/session-token?_data=routes%2Fauth.%24로 진입한 경우,
+    // 빈 화면 없이 클라이언트 컴포넌트가 즉시 App Bridge idToken()을 받아 원래 경로로 복귀하도록 JSON 데이터를 반환합니다.
+    if (isRemixClientDataFetch) {
+      return json({
+        apiKey: configuredApiKey,
+        shop: bounceShop,
+        host: bounceHost,
+        reloadTarget: reqUrl.searchParams.get("shopify-reload") || "",
+        exitTarget: reqUrl.searchParams.get("exitIframe") || "",
+      });
+    }
+
     const normalizedRequest = ensureEmbeddedHostParam(
       request,
       bounceShop || undefined
@@ -185,7 +177,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
     try {
       await authenticate.admin(normalizedRequest);
-      return null;
+      return json({
+        apiKey: configuredApiKey,
+        shop: bounceShop,
+        host: bounceHost,
+        reloadTarget: "",
+        exitTarget: "",
+      });
     } catch (errOrResponse) {
       if (errOrResponse instanceof Response) {
         const headers = new Headers(errOrResponse.headers);
@@ -214,3 +212,115 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   });
 };
+
+// 클라이언트 SPA 전환으로 /auth/session-token에 도달했을 때 빈 화면을 원천 방지하고
+// App Bridge idToken을 즉시 획득해 목표 페이지로 이동시키는 복구 컴포넌트
+export default function AuthSessionBounceFallback() {
+  const data = useLoaderData<typeof loader>();
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    if (data.exitTarget) {
+      window.open(data.exitTarget, "_top");
+      return;
+    }
+
+    const currentUrl = new URL(window.location.href);
+    const rawReload =
+      data.reloadTarget || currentUrl.searchParams.get("shopify-reload") || "/app";
+
+    const win = window as unknown as {
+      shopify?: {
+        idToken?: () => Promise<string>;
+        config?: { shop?: string; host?: string };
+      };
+    };
+
+    const resolveAndNavigate = async () => {
+      const dest = new URL(rawReload, window.location.origin);
+      const effectiveShop =
+        dest.searchParams.get("shop") ||
+        data.shop ||
+        win.shopify?.config?.shop ||
+        "";
+      const effectiveHost =
+        dest.searchParams.get("host") ||
+        data.host ||
+        win.shopify?.config?.host ||
+        "";
+
+      if (effectiveShop && !dest.searchParams.get("shop")) {
+        dest.searchParams.set("shop", effectiveShop);
+      }
+      if (effectiveHost && !dest.searchParams.get("host")) {
+        dest.searchParams.set("host", effectiveHost);
+      }
+      if (!dest.searchParams.get("embedded")) {
+        dest.searchParams.set("embedded", "1");
+      }
+
+      if (typeof win.shopify?.idToken === "function") {
+        try {
+          const token = await Promise.race([
+            win.shopify.idToken(),
+            new Promise<string>((resolve) =>
+              setTimeout(() => resolve(""), 2500)
+            ),
+          ]);
+          if (token) {
+            dest.searchParams.set("id_token", token);
+            window.location.replace(`${dest.pathname}${dest.search}`);
+            return;
+          }
+        } catch {
+          // 폴백으로 전체 문서 새로고침 수행
+        }
+      }
+
+      // 문서 전체 로드를 수행하여 서버의 App Bridge HTML 바운스 실행
+      const bounceDocUrl = new URL("/auth/session-token", window.location.origin);
+      if (effectiveShop) bounceDocUrl.searchParams.set("shop", effectiveShop);
+      if (effectiveHost) bounceDocUrl.searchParams.set("host", effectiveHost);
+      bounceDocUrl.searchParams.set("shopify-reload", dest.toString());
+      window.location.replace(`${bounceDocUrl.pathname}${bounceDocUrl.search}`);
+    };
+
+    void resolveAndNavigate();
+  }, [data]);
+
+  return (
+    <div
+      style={{
+        padding: "32px 16px",
+        fontFamily:
+          "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+        backgroundColor: "#f1f2f4",
+        minHeight: "100vh",
+      }}
+    >
+      <script
+        src="https://cdn.shopify.com/shopifycloud/app-bridge.js"
+        data-api-key={data.apiKey}
+      />
+      <div
+        style={{
+          maxWidth: "560px",
+          margin: "24px auto",
+          background: "#ffffff",
+          border: "1px solid #e1e3e5",
+          borderRadius: "12px",
+          padding: "24px",
+        }}
+      >
+        <div style={{ fontSize: "16px", fontWeight: 700, marginBottom: "8px" }}>
+          Authenticating Embedded Session...
+        </div>
+        <div style={{ fontSize: "14px", color: "#5c5f62" }}>
+          Refreshing Shopify Admin session token for{" "}
+          <strong>{data.shop || "connected store"}</strong>.
+        </div>
+      </div>
+    </div>
+  );
+}
