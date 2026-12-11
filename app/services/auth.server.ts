@@ -117,6 +117,39 @@ export async function fetchShopInstallationSnapshot(
   }
 }
 
+const EMBEDDED_CTX_COOKIE = "ds_embedded_ctx";
+
+export function buildEmbeddedContextCookie(shop: string, host: string): string {
+  const payload = encodeURIComponent(JSON.stringify({ shop, host }));
+  return `${EMBEDDED_CTX_COOKIE}=${payload}; Path=/; Max-Age=86400; SameSite=None; Secure; HttpOnly`;
+}
+
+function parseEmbeddedContextCookie(request: Request): {
+  shop?: string;
+  host?: string;
+} {
+  const rawCookie = request.headers.get("cookie") || "";
+  if (!rawCookie.includes(`${EMBEDDED_CTX_COOKIE}=`)) {
+    return {};
+  }
+  for (const part of rawCookie.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(`${EMBEDDED_CTX_COOKIE}=`)) {
+      const rawVal = trimmed.slice(EMBEDDED_CTX_COOKIE.length + 1);
+      try {
+        const parsed = JSON.parse(decodeURIComponent(rawVal)) as {
+          shop?: string;
+          host?: string;
+        };
+        return parsed;
+      } catch {
+        return {};
+      }
+    }
+  }
+  return {};
+}
+
 function isShopifyAuthenticatedRequest(request: Request): boolean {
   const url = new URL(request.url);
   const hasShopifyParams =
@@ -139,7 +172,12 @@ function isShopifyAuthenticatedRequest(request: Request): boolean {
     }
   }
 
-  return hasShopifyParams || hasBearer || hasEmbeddedReferer;
+  const cookieCtx = parseEmbeddedContextCookie(request);
+  const hasEmbeddedCookie = Boolean(cookieCtx.shop);
+
+  return (
+    hasShopifyParams || hasBearer || hasEmbeddedReferer || hasEmbeddedCookie
+  );
 }
 
 function createPreservingRedirect(request: Request) {
@@ -276,7 +314,7 @@ export async function withDetailedLoaderError<T>(
   }
 }
 
-// 임베디드 요청(사이드바 NavMenu 이동 포함)에 shop/host가 누락된 경우 동일 출처 Referer 또는 base64 host로 자동 복원하여 /auth/login 튕김 원천 방지
+// 임베디드 요청(사이드바 NavMenu 이동 포함)에 shop/host가 누락된 경우 동일 출처 Referer, 쿠키 또는 base64 host로 자동 복원하여 /auth/login 튕김 원천 방지
 export function ensureEmbeddedHostParam(
   request: Request,
   fallbackShop?: string
@@ -298,8 +336,13 @@ export function ensureEmbeddedHostParam(
     }
   }
 
+  const cookieCtx = parseEmbeddedContextCookie(request);
   const shop =
-    url.searchParams.get("shop") || fallbackShop || refererShop || "";
+    url.searchParams.get("shop") ||
+    fallbackShop ||
+    refererShop ||
+    cookieCtx.shop ||
+    "";
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*\.myshopify\.com$/i.test(shop)) {
     return request;
   }
@@ -312,8 +355,24 @@ export function ensureEmbeddedHostParam(
 
   if (!url.searchParams.get("host")) {
     const encodedHost =
-      refererHost || Buffer.from(`${shop}/admin`, "utf8").toString("base64");
+      refererHost ||
+      cookieCtx.host ||
+      Buffer.from(`${shop}/admin`, "utf8").toString("base64");
     url.searchParams.set("host", encodedHost);
+    mutated = true;
+  }
+
+  // iframe 내부 문서 요청(Sec-Fetch-Dest: iframe 또는 쿠키/Referer 복원)인 경우 embedded=1을 함께 보장하여 /auth/session-token 바운스로 연결
+  const secFetchDest = (
+    request.headers.get("sec-fetch-dest") || ""
+  ).toLowerCase();
+  const isRemixDataFetch = url.searchParams.has("_data");
+  if (
+    !isRemixDataFetch &&
+    !url.searchParams.get("embedded") &&
+    (secFetchDest === "iframe" || Boolean(cookieCtx.shop) || Boolean(refererShop))
+  ) {
+    url.searchParams.set("embedded", "1");
     mutated = true;
   }
 

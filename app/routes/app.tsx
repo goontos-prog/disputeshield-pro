@@ -16,6 +16,7 @@ import enTranslations from "@shopify/polaris/locales/en.json";
 import { ShopifyRouteErrorBoundary } from "~/components/ShopifyErrorBoundary";
 import {
   authenticateMerchant,
+  buildEmbeddedContextCookie,
   withDetailedLoaderError,
 } from "~/services/auth.server";
 import { ensureShopPolicy } from "~/services/policy.server";
@@ -26,43 +27,81 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("AppLayoutLoader", async () => {
     const auth = await authenticateMerchant(request);
     const policy = await ensureShopPolicy(auth.shop);
+    const reqUrl = new URL(request.url);
+    const resolvedHost =
+      reqUrl.searchParams.get("host") ||
+      Buffer.from(`${auth.shop}/admin`, "utf8").toString("base64");
 
-    return json({
-      apiKey: configuredApiKey,
-      isEmbedded: auth.isEmbedded,
-      isDemoMode: auth.isDemoMode,
-      shop: auth.shop,
-      subscriptionStatus: policy.subscriptionStatus,
-      planName: policy.planName,
-      polarisTranslations: enTranslations,
-    });
+    const headers = new Headers();
+    if (auth.isEmbedded && auth.shop) {
+      headers.append(
+        "Set-Cookie",
+        buildEmbeddedContextCookie(auth.shop, resolvedHost)
+      );
+    }
+
+    return json(
+      {
+        apiKey: configuredApiKey,
+        isEmbedded: auth.isEmbedded,
+        isDemoMode: auth.isDemoMode,
+        shop: auth.shop,
+        host: resolvedHost,
+        subscriptionStatus: policy.subscriptionStatus,
+        planName: policy.planName,
+        polarisTranslations: enTranslations,
+      },
+      { headers }
+    );
   });
 };
 
-// 클라이언트 라우팅 시 Shopify 임베디드 쿼리 파라미터(shop, host, embedded, locale)를 유지하는 헬퍼
+// App Bridge v4가 history.replaceState로 window.location.search를 비운 뒤에도
+// sessionStorage 또는 초기 로더 컨텍스트에서 shop/host/embedded를 복원하여 항상 안전한 경로를 생성합니다.
 export function preserveEmbeddedSearch(
   targetPath: string,
   currentSearch: string,
   extraParams?: Record<string, string>
 ): string {
+  const [basePath, inlineQuery] = targetPath.split("?");
   const current = new URLSearchParams(currentSearch);
-  const next = new URLSearchParams();
+  const next = new URLSearchParams(inlineQuery || "");
 
   for (const key of ["shop", "host", "embedded", "locale"]) {
     const value = current.get(key);
-    if (value) {
+    if (value && !next.has(key)) {
       next.set(key, value);
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    try {
+      const savedShop = window.sessionStorage.getItem("ds_embedded_shop");
+      const savedHost = window.sessionStorage.getItem("ds_embedded_host");
+      if (savedShop && !next.has("shop")) {
+        next.set("shop", savedShop);
+      }
+      if (savedHost && !next.has("host")) {
+        next.set("host", savedHost);
+      }
+      if ((savedShop || savedHost) && !next.has("embedded")) {
+        next.set("embedded", "1");
+      }
+    } catch {
+      // 샌드박스 스토리지 제한 환경에서는 무시
     }
   }
 
   if (extraParams) {
     for (const [k, v] of Object.entries(extraParams)) {
-      next.set(k, v);
+      if (v) {
+        next.set(k, v);
+      }
     }
   }
 
   const qs = next.toString();
-  return qs ? `${targetPath}?${qs}` : targetPath;
+  return qs ? `${basePath}?${qs}` : basePath;
 }
 
 export default function EmbeddedAppLayout() {
@@ -71,6 +110,7 @@ export default function EmbeddedAppLayout() {
     isEmbedded,
     isDemoMode,
     shop,
+    host,
     subscriptionStatus,
     planName,
     polarisTranslations,
@@ -78,13 +118,31 @@ export default function EmbeddedAppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // Shopify Admin 좌측 사이드바 NavMenu 클릭 시 shop/host/embedded 쿼리 파라미터를 보존하여 /auth/login 튕김 원천 차단
+  // App Bridge가 URL 쿼리를 정리하기 전/후에 상관없이 shop과 host를 sessionStorage에 유지하고
+  // 좌측 Shopify Admin 사이드바(NavMenu) 클릭 시 shop/host/embedded를 포함한 클라이언트 라우팅 수행
   useEffect(() => {
+    if (isEmbedded && shop) {
+      try {
+        window.sessionStorage.setItem("ds_embedded_shop", shop);
+        if (host) {
+          window.sessionStorage.setItem("ds_embedded_host", host);
+        }
+      } catch {
+        // 스토리지 비활성 환경 무시
+      }
+    }
+
     const handleShopifyNav = (event: Event) => {
       const rawHref = (event.target as HTMLElement | null)?.getAttribute("href");
       if (rawHref && rawHref.startsWith("/")) {
         event.stopImmediatePropagation();
-        navigate(preserveEmbeddedSearch(rawHref, location.search));
+        navigate(
+          preserveEmbeddedSearch(rawHref, location.search, {
+            shop,
+            host,
+            ...(isEmbedded ? { embedded: "1" } : {}),
+          })
+        );
       }
     };
 
@@ -92,7 +150,7 @@ export default function EmbeddedAppLayout() {
     return () => {
       window.removeEventListener("shopify:navigate", handleShopifyNav, true);
     };
-  }, [navigate, location.search]);
+  }, [isEmbedded, shop, host, navigate, location.search]);
 
   const tabs = [
     {
@@ -128,13 +186,14 @@ export default function EmbeddedAppLayout() {
   const isSubscribed =
     subscriptionStatus === "ACTIVE" || subscriptionStatus === "TRIALING";
 
+  // App Bridge v4 스크립트는 root.tsx의 <head> 최상단에서 단일 동기 로드되므로 중복 <script> 삽입을 막기 위해 isEmbeddedApp={false} 전달
   return (
     <AppProvider
-      isEmbeddedApp={isEmbedded}
+      isEmbeddedApp={false}
       apiKey={apiKey}
       i18n={polarisTranslations}
     >
-      {/* Shopify Admin 사이드바 네비게이션 메뉴 */}
+      {/* Shopify Admin 좌측 사이드바 네비게이션 메뉴 */}
       {isEmbedded && (
         <NavMenu>
           <Link to="/app" rel="home">
@@ -146,7 +205,7 @@ export default function EmbeddedAppLayout() {
         </NavMenu>
       )}
 
-      {/* 상단 Polaris 앱 바 및 탭 네비게이션 (인쇄 시 ds-no-print로 자동 숨김) */}
+      {/* 상단 Polaris 앱 바 및 탭 네비게이션 */}
       <div className="ds-no-print">
         <Box
           background="bg-surface"
@@ -180,7 +239,11 @@ export default function EmbeddedAppLayout() {
                 selected={selectedTabIndex}
                 onSelect={(idx) =>
                   navigate(
-                    preserveEmbeddedSearch(tabs[idx].path, location.search)
+                    preserveEmbeddedSearch(tabs[idx].path, location.search, {
+                      shop,
+                      host,
+                      ...(isEmbedded ? { embedded: "1" } : {}),
+                    })
                   )
                 }
               />
