@@ -1,11 +1,41 @@
 import type { LoaderFunctionArgs } from "@remix-run/node";
-import { withDetailedLoaderError } from "~/services/auth.server";
+import {
+  ensureEmbeddedHostParam,
+  withDetailedLoaderError,
+} from "~/services/auth.server";
 import {
   authenticate,
   configuredApiKey,
   resolvedAppUrl,
 } from "~/shopify.server";
 import { enforceShopifyIframeHeaders } from "~/utils/iframe-headers.server";
+
+// shopify-reload 파라미터나 현재 요청 URL에서 shop 및 host 값을 추출하는 헬퍼
+function extractShopAndHostForBounce(requestUrl: string): {
+  shop: string;
+  host: string;
+} {
+  const url = new URL(requestUrl);
+  let shop = url.searchParams.get("shop") || "";
+  let host = url.searchParams.get("host") || "";
+
+  const reloadTarget = url.searchParams.get("shopify-reload") || "";
+  if ((!shop || !host) && reloadTarget) {
+    try {
+      const reloadUrl = new URL(reloadTarget, url.origin);
+      shop = shop || reloadUrl.searchParams.get("shop") || "";
+      host = host || reloadUrl.searchParams.get("host") || "";
+    } catch {
+      // 잘못된 shopify-reload URL 무시
+    }
+  }
+
+  if (shop && !host) {
+    host = Buffer.from(`${shop}/admin`, "utf8").toString("base64");
+  }
+
+  return { shop, host };
+}
 
 function buildVisibleAppBridgeHtml(
   rawScriptFragment: string,
@@ -14,7 +44,9 @@ function buildVisibleAppBridgeHtml(
   const url = new URL(requestUrl);
   const exitDestination = url.searchParams.get("exitIframe") || "";
   const reloadTarget = url.searchParams.get("shopify-reload") || "";
-  const shop = url.searchParams.get("shop") || "store";
+  const { shop: extractedShop, host: extractedHost } =
+    extractShopAndHostForBounce(requestUrl);
+  const displayShop = extractedShop || "store";
 
   const safeExitUrl = exitDestination.startsWith("/")
     ? `${resolvedAppUrl}${exitDestination}`
@@ -22,6 +54,42 @@ function buildVisibleAppBridgeHtml(
 
   const escapedExitHref = safeExitUrl.replace(/"/g, "&quot;");
   const escapedReload = reloadTarget.replace(/"/g, "&quot;");
+  const jsSafeShop = JSON.stringify(extractedShop);
+  const jsSafeHost = JSON.stringify(extractedHost);
+
+  // App Bridge v4 스크립트가 실행되기 직전에 window.location.search에 shop과 host가 반드시 존재하도록 동기 복원하여
+  // "App Bridge Next: missing required configuration fields: shop" 에러를 원천 차단합니다.
+  const preAppBridgeConfigFixScript = `<script>
+    (function() {
+      try {
+        var u = new URL(window.location.href);
+        var s = u.searchParams.get("shop") || "";
+        var h = u.searchParams.get("host") || "";
+        var reloadParam = u.searchParams.get("shopify-reload") || "";
+        if ((!s || !h) && reloadParam) {
+          try {
+            var ru = new URL(reloadParam, window.location.origin);
+            s = s || ru.searchParams.get("shop") || "";
+            h = h || ru.searchParams.get("host") || "";
+          } catch (e) {}
+        }
+        s = s || ${jsSafeShop} || "";
+        h = h || ${jsSafeHost} || "";
+        var changed = false;
+        if (s && !u.searchParams.get("shop")) {
+          u.searchParams.set("shop", s);
+          changed = true;
+        }
+        if (h && !u.searchParams.get("host")) {
+          u.searchParams.set("host", h);
+          changed = true;
+        }
+        if (changed) {
+          window.history.replaceState(null, "", u.pathname + "?" + u.searchParams.toString());
+        }
+      } catch (err) {}
+    })();
+  </script>`;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -30,6 +98,7 @@ function buildVisibleAppBridgeHtml(
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="shopify-api-key" content="${configuredApiKey}" />
   <title>DisputeShield — Authenticating Embedded Session</title>
+  ${preAppBridgeConfigFixScript}
   ${rawScriptFragment}
   <style>
     body {
@@ -76,7 +145,7 @@ function buildVisibleAppBridgeHtml(
 <body>
   <div class="card">
     <h1 class="title">Connecting DisputeShield to Admin...</h1>
-    <p class="sub">Verifying Managed Installation session token for <strong>${shop}</strong>.</p>
+    <p class="sub">Verifying Managed Installation session token for <strong>${displayShop}</strong>.</p>
     ${
       escapedExitHref
         ? `<p><a class="btn" href="${escapedExitHref}" target="_top">Continue to Confirmation &rarr;</a></p>`
@@ -108,22 +177,31 @@ function buildVisibleAppBridgeHtml(
 // 순수 리소스 라우트: default 컴포넌트와 ErrorBoundary를 선언하지 않아 App Bridge 스크립트와 React 하이드레이션 충돌 방지
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("AuthRoute", async () => {
+    const { shop: bounceShop } = extractShopAndHostForBounce(request.url);
+    const normalizedRequest = ensureEmbeddedHostParam(
+      request,
+      bounceShop || undefined
+    );
+
     try {
-      await authenticate.admin(request);
+      await authenticate.admin(normalizedRequest);
       return null;
     } catch (errOrResponse) {
       if (errOrResponse instanceof Response) {
         const headers = new Headers(errOrResponse.headers);
-        enforceShopifyIframeHeaders(headers, request.url);
+        enforceShopifyIframeHeaders(headers, normalizedRequest.url);
 
         const contentType = headers.get("content-type") || "";
         if (errOrResponse.status === 200 && contentType.includes("text/html")) {
           const rawHtml = await errOrResponse.text();
           headers.set("Content-Type", "text/html; charset=utf-8");
-          return new Response(buildVisibleAppBridgeHtml(rawHtml, request.url), {
-            status: 200,
-            headers,
-          });
+          return new Response(
+            buildVisibleAppBridgeHtml(rawHtml, normalizedRequest.url),
+            {
+              status: 200,
+              headers,
+            }
+          );
         }
 
         return new Response(errOrResponse.body, {
