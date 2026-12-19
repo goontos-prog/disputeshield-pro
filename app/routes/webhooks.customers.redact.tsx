@@ -1,14 +1,15 @@
 import type { ActionFunctionArgs } from "@remix-run/node";
 import prisma from "~/db.server";
 import { hashCustomerKey } from "~/services/risk-engine.server";
-import { authenticate } from "~/shopify.server";
+import { handleShopifyWebhook } from "~/services/webhook-auth.server";
 
-// GDPR 필수 웹훅: customers/redact (무효 HMAC 시 401 반환, 정상 HMAC 시 방어형 삭제 후 즉시 200 반환)
+export const loader = async () =>
+  new Response("Method Not Allowed", { status: 405 });
+
+// GDPR 필수 웹훅: customers/redact (무효 HMAC 시 즉시 401 반환, 정상 HMAC 시 즉시 200 반환 및 해시 레코드 영구 삭제)
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { topic, shop, payload } = await authenticate.webhook(request);
-  console.log(`[DisputeShield GDPR] ${topic} 수신 (${shop})`);
-
-  try {
+  return handleShopifyWebhook(request, async ({ shop, payload }) => {
+    if (!shop) return;
     const body = (payload ?? {}) as {
       customer?: { id?: number | string; email?: string };
     };
@@ -25,9 +26,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         where: { shop, customerKey: { in: keys } },
       });
     }
-  } catch (err) {
-    console.error(`[DisputeShield GDPR] ${topic} 정리 경고 (${shop}):`, err);
-  }
-
-  return new Response(null, { status: 200 });
+    if (body.customer?.email) {
+      await prisma.disputeCase.updateMany({
+        where: { shop, customerRef: body.customer.email },
+        data: { customerRef: "" },
+      });
+    }
+  });
 };

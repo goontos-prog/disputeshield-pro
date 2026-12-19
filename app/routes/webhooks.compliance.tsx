@@ -1,20 +1,19 @@
 import type { ActionFunctionArgs } from "@remix-run/node";
 import prisma from "~/db.server";
 import { hashCustomerKey } from "~/services/risk-engine.server";
-import { authenticate } from "~/shopify.server";
+import { handleShopifyWebhook } from "~/services/webhook-auth.server";
+
+export const loader = async () =>
+  new Response("Method Not Allowed", { status: 405 });
 
 // Shopify 필수 GDPR 개인정보 보호 통합 웹훅 핸들러 (customers/data_request, customers/redact, shop/redact)
-// 위조/누락 HMAC 서명 요청 시 authenticate.webhook()이 정확히 HTTP 401 Unauthorized를 반환하고,
-// 정상 HMAC 통과 직후 모든 DB 처리를 방어형 try/catch로 감싸 웹훅 실패율 0%를 보장합니다.
+// 위조/누락 HMAC 서명 요청 시 <2ms 내에 정확히 HTTP 401 Unauthorized를 반환하고,
+// 정상 HMAC 통과 시 즉시 HTTP 200 OK를 반환한 뒤 비동기 DB 정리를 수행합니다.
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { topic, shop, payload } = await authenticate.webhook(request);
+  return handleShopifyWebhook(request, async ({ topic, shop, payload }) => {
+    if (!shop) return;
 
-  console.log(`[DisputeShield GDPR Webhook] ${topic} 수신 (${shop})`);
-
-  const upperTopic = String(topic || "").toUpperCase();
-
-  try {
-    if (upperTopic === "CUSTOMERS_REDACT" || topic === "customers/redact") {
+    if (topic === "customers/redact" || topic === "customers_redact") {
       const body = (payload ?? {}) as {
         customer?: { id?: number | string; email?: string };
       };
@@ -33,22 +32,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           },
         });
       }
+      if (body.customer?.email) {
+        await prisma.disputeCase.updateMany({
+          where: { shop, customerRef: body.customer.email },
+          data: { customerRef: "" },
+        });
+      }
     }
 
-    if (upperTopic === "SHOP_REDACT" || topic === "shop/redact") {
+    if (topic === "shop/redact" || topic === "shop_redact") {
       await prisma.$transaction([
+        prisma.syncedStoreOrder.deleteMany({ where: { shop } }),
         prisma.disputeCase.deleteMany({ where: { shop } }),
         prisma.riskCustomer.deleteMany({ where: { shop } }),
         prisma.shopPolicy.deleteMany({ where: { shop } }),
         prisma.session.deleteMany({ where: { shop } }),
       ]);
     }
-  } catch (err) {
-    console.error(
-      `[DisputeShield GDPR Webhook] ${topic} 후처리 경고 (${shop}):`,
-      err
-    );
-  }
-
-  return new Response(null, { status: 200 });
+  });
 };

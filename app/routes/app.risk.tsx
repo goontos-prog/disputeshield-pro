@@ -39,10 +39,13 @@ import {
   recordBuyerIncident,
   syncLiveShopifyOrders,
 } from "~/services/risk-engine.server";
+import { formatStoreCurrency } from "~/utils/currency";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("RiskWatchlistLoader", async () => {
     const auth = await requireActiveSubscription(request);
+    // 감시 목록 진입 시 실제 스토어 주문·환불 이력 자동 실시간 동기화
+    await syncLiveShopifyOrders(auth, { first: 25, minIntervalMs: 2500 });
     const policy = await ensureShopPolicy(auth.shop);
 
     const customers = await prisma.riskCustomer.findMany({
@@ -125,7 +128,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         totalOrdersHint: 3,
         signatureThreshold: policy.signatureThreshold,
       });
-      // 연속 2회 환불 패턴을 즉시 재현하여 경고 등급 확인 지원
       await recordBuyerIncident({
         shop: auth.shop,
         rawIdentifier: chosen.email,
@@ -152,7 +154,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     if (intent === "sync_orders_risk") {
-      const syncResult = await syncLiveShopifyOrders(auth);
+      const syncResult = await syncLiveShopifyOrders(auth, {
+        first: 50,
+        force: true,
+      });
       return json({
         ok: true,
         notice: `Scanned ${syncResult.syncedOrdersCount} recent Shopify orders and updated ${syncResult.flaggedBuyersUpdated} buyer risk profiles.`,
@@ -308,7 +313,7 @@ export default function RepeatRefunderWatchlistPage() {
                 Flagged Refund &amp; Dispute Exposure
               </Text>
               <Text as="p" variant="headingXl" fontWeight="bold">
-                ${stats.totalExposure.toFixed(2)} {currency}
+                {formatStoreCurrency(stats.totalExposure, currency)}
               </Text>
               <Text as="span" variant="bodySm" tone="subdued">
                 Cumulative claims across watchlist profiles
@@ -325,7 +330,7 @@ export default function RepeatRefunderWatchlistPage() {
                 {stats.signatureHoldCount}
               </Text>
               <Text as="span" variant="bodySm" tone="subdued">
-                Auto-triggered over ${signatureThreshold.toFixed(0)} threshold
+                Auto-triggered over {formatStoreCurrency(signatureThreshold, currency)} threshold
               </Text>
             </BlockStack>
           </Card>
@@ -499,10 +504,10 @@ export default function RepeatRefunderWatchlistPage() {
 
                   <IndexTable.Cell>
                     <Text as="span" variant="bodyMd" fontWeight="bold">
-                      $
-                      {(
-                        c.totalRefundedAmount + c.totalDisputedAmount
-                      ).toFixed(2)}
+                      {formatStoreCurrency(
+                        c.totalRefundedAmount + c.totalDisputedAmount,
+                        currency
+                      )}
                     </Text>
                   </IndexTable.Cell>
 

@@ -1,0 +1,23 @@
+name: Render Production Keep-Warm Healthcheck
+
+on:
+  schedule:
+    # Render 인스턴스의 15분 비활성 슬립(Cold Start -> Shopify 5초 웹훅 6,000ms 타임아웃)을 원천 방지하기 위해 주기적 /api/health 호출
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping DisputeShield Render Production Health Endpoint
+        run: |
+          URL="https://disputeshield-pro.onrender.com/api/health"
+          STATUS=$(curl -s -o /tmp/health.json -w "%{http_code}" --max-time 60 "$URL")
+          echo "$URL -> HTTP Status: $STATUS"
+          cat /tmp/health.json || true
+          echo ""
+          if [ "$STATUS" != "200" ]; then
+            exit 1
+          fi

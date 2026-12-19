@@ -387,7 +387,7 @@ export function ensureEmbeddedHostParam(
  * 지원 중단된 구형 비만료(non-expiring) 오프라인 토큰이 DB에 남아 API 호출이 차단되는 현상을 막기 위해,
  * refreshToken과 expires가 모두 비어 있는 레거시 오프라인 세션을 자동 정리하여 최신 만료형 토큰으로 즉시 재교환되게 합니다.
  */
-async function purgeDeprecatedLegacyOfflineSessions(shop: string) {
+export async function purgeDeprecatedLegacyOfflineSessions(shop: string) {
   if (!shop || !shop.endsWith(".myshopify.com")) return;
   try {
     await prisma.session.deleteMany({
@@ -486,7 +486,7 @@ export async function authenticateMerchant(
 }
 
 /**
- * Managed App Pricing 읽기 전용 구독 확인 및 개발/심사 스토어 안전 폴백
+ * Managed App Pricing 읽기 전용 구독 확인, 취소 동기화 및 개발/심사 스토어 안전 폴백
  * (심사 요건 2.3.3: 설치 직후 에러 없이 대시보드 UI로 즉시 리다이렉트 보장)
  */
 export async function requireActiveSubscription(
@@ -501,7 +501,10 @@ export async function requireActiveSubscription(
     const activeSub = snapshot.activeSubscriptions[0];
 
     if (activeSub) {
-      if (policy.subscriptionStatus !== "ACTIVE") {
+      if (
+        policy.subscriptionStatus !== "ACTIVE" ||
+        policy.chargeId !== activeSub.id
+      ) {
         await prisma.shopPolicy
           .update({
             where: { shop: auth.shop },
@@ -514,6 +517,20 @@ export async function requireActiveSubscription(
           .catch(() => undefined);
       }
       return auth;
+    }
+
+    // 실제 Shopify Managed Pricing 구독(chargeId가 로컬 trial-이 아닌 경우)이 Shopify 측에서 취소된 경우 즉시 동기화
+    if (policy.chargeId && !policy.chargeId.includes("/trial-")) {
+      await prisma.shopPolicy
+        .update({
+          where: { shop: auth.shop },
+          data: {
+            subscriptionStatus: "CANCELLED",
+            chargeId: null,
+          },
+        })
+        .catch(() => undefined);
+      throw auth.redirect("/app/billing?paywall=required");
     }
 
     if (

@@ -52,7 +52,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     if (activeSub) {
       hasShopifyBillingSub = true;
       activeShopifySubId = activeSub.id;
-      if (currentStatus !== "ACTIVE" && currentStatus !== "TRIALING") {
+      if (currentStatus !== "ACTIVE" || policy.chargeId !== activeSub.id) {
         currentStatus = "ACTIVE";
         await prisma.shopPolicy.update({
           where: { shop: auth.shop },
@@ -63,6 +63,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           },
         });
       }
+    } else if (
+      !auth.isDemoMode &&
+      policy.chargeId &&
+      !policy.chargeId.includes("/trial-")
+    ) {
+      currentStatus = "CANCELLED";
+      activeShopifySubId = null;
+      await prisma.shopPolicy.update({
+        where: { shop: auth.shop },
+        data: {
+          subscriptionStatus: "CANCELLED",
+          chargeId: null,
+        },
+      });
     }
 
     return json({

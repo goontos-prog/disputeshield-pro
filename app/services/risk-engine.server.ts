@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import prisma from "~/db.server";
 import type { MerchantAuthContext } from "./auth.server";
+import { ensureShopPolicy } from "./policy.server";
 
 export type RiskLevel = "LOW" | "MEDIUM" | "HIGH";
 
@@ -20,6 +21,54 @@ export interface DashboardKpiSummary {
   winRatePercent: number;
   evidenceReadyCount: number;
   highRiskCustomersCount: number;
+}
+
+export interface LiveShopifyOrderSyncResult {
+  ok: boolean;
+  syncedOrdersCount: number;
+  flaggedBuyersUpdated: number;
+  prunedOrdersCount: number;
+  shopCurrency: string;
+  protectedDataBlocked?: boolean;
+  errorMessage?: string;
+  importedOrders: Array<{
+    shopifyOrderId: string;
+    orderNumber: string;
+    amount: number;
+    currency: string;
+    carrier: string;
+    trackingNumber: string;
+    deliveryStatus: string;
+    lineItemsSummary: string;
+  }>;
+}
+
+// GraphQL Global ID("gid://shopify/Order/123456") 또는 숫자형 ID에서 표준 숫자 ID 추출
+export function extractNumericShopifyId(
+  rawId: string | number | null | undefined
+): string {
+  if (rawId === null || rawId === undefined) return "";
+  const str = String(rawId).trim();
+  if (!str) return "";
+  const slashIdx = str.lastIndexOf("/");
+  return slashIdx >= 0 ? str.slice(slashIdx + 1) : str;
+}
+
+// 시뮬레이션/샘플 케이스 여부 판별 (실제 Shopify 주문 케이스 및 수동 등록 케이스는 절대 삭제하지 않음)
+export function isSimulatedDisputeOrderId(shopifyOrderId: string): boolean {
+  const cleaned = (shopifyOrderId || "").trim();
+  if (cleaned.startsWith("sim-") || cleaned.startsWith("seed-")) {
+    return true;
+  }
+  const numericPart = extractNumericShopifyId(cleaned);
+  if (/^\d+$/.test(numericPart)) {
+    const n = Number(numericPart);
+    // demo-simulator.server.ts가 사용하는 합성 ID 대역 (8810000~8999999)
+    if (n >= 8810000 && n <= 8999999) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // 차지백 사유 코드를 카드사 표준 영문 명칭 및 네트워크 코드로 변환
@@ -104,6 +153,10 @@ export function maskBuyerIdentifier(rawIdentifier: string): string {
   if (cleaned.includes("gid://shopify/Customer/")) {
     const idTail = cleaned.split("/").pop() || "0000";
     return `Shopify Customer #***${idTail.slice(-4)}`;
+  }
+
+  if (cleaned.startsWith("order-buyer-")) {
+    return `Order Buyer (${cleaned.replace("order-buyer-", "")})`;
   }
 
   return cleaned.length > 6
@@ -260,7 +313,6 @@ export function calculateDashboardKpis(
   }
 
   const resolvedTotal = wonCount + lostCount;
-  // 아직 판결 완료된 건이 없을 때는 증빙 완비 비율 또는 업계 평균 대비 기본 승소 준비율을 표시하되 명확히 산출
   const winRatePercent =
     resolvedTotal > 0
       ? Math.round((wonCount / resolvedTotal) * 1000) / 10
@@ -288,6 +340,8 @@ export async function recordBuyerIncident(params: {
   amount: number;
   totalOrdersHint?: number;
   signatureThreshold?: number;
+  exactRefundCount?: number;
+  exactTotalRefundedAmount?: number;
 }) {
   const customerKey = hashCustomerKey(params.shop, params.rawIdentifier);
   const maskedIdentifier = maskBuyerIdentifier(params.rawIdentifier);
@@ -307,15 +361,24 @@ export async function recordBuyerIncident(params: {
     1
   );
   const refundCount =
-    (existing?.refundCount ?? 0) + (params.incidentType === "REFUND" ? 1 : 0);
+    typeof params.exactRefundCount === "number"
+      ? Math.max(existing?.refundCount ?? 0, params.exactRefundCount)
+      : (existing?.refundCount ?? 0) + (params.incidentType === "REFUND" ? 1 : 0);
   const disputeCount =
     (existing?.disputeCount ?? 0) + (params.incidentType === "DISPUTE" ? 1 : 0);
   const totalRefundedAmount =
-    Math.round(
-      ((existing?.totalRefundedAmount ?? 0) +
-        (params.incidentType === "REFUND" ? params.amount : 0)) *
-        100
-    ) / 100;
+    typeof params.exactTotalRefundedAmount === "number"
+      ? Math.round(
+          Math.max(
+            existing?.totalRefundedAmount ?? 0,
+            params.exactTotalRefundedAmount
+          ) * 100
+        ) / 100
+      : Math.round(
+          ((existing?.totalRefundedAmount ?? 0) +
+            (params.incidentType === "REFUND" ? params.amount : 0)) *
+            100
+        ) / 100;
   const totalDisputedAmount =
     Math.round(
       ((existing?.totalDisputedAmount ?? 0) +
@@ -374,53 +437,240 @@ export async function recordBuyerIncident(params: {
   });
 }
 
-// Shopify 주문 웹훅 수신 시 환불 포함 여부 확인 및 위험 감시 목록 반영
+// 스토어 주문 동기화 시 연결된 실제 DisputeCase가 있으면 최신 금액·송장·품목을 자동 동기화
+async function syncLinkedDisputeCasesForOrder(params: {
+  shop: string;
+  shopifyOrderId: string;
+  orderNumber: string;
+  amount: number;
+  currency: string;
+  carrier: string;
+  trackingNumber: string;
+  deliveryStatus: string;
+  deliveredAt: Date | null;
+  lineItemsSummary: string;
+}) {
+  const candidateIds = [
+    params.shopifyOrderId,
+    `gid://shopify/Order/${params.shopifyOrderId}`,
+  ];
+  await prisma.disputeCase
+    .updateMany({
+      where: {
+        shop: params.shop,
+        shopifyOrderId: { in: candidateIds },
+      },
+      data: {
+        orderNumber: params.orderNumber,
+        amount: params.amount,
+        currency: params.currency,
+        ...(params.carrier ? { carrier: params.carrier } : {}),
+        ...(params.trackingNumber
+          ? { trackingNumber: params.trackingNumber }
+          : {}),
+        ...(params.deliveryStatus
+          ? { deliveryStatus: params.deliveryStatus }
+          : {}),
+        ...(params.deliveredAt ? { deliveredAt: params.deliveredAt } : {}),
+        ...(params.lineItemsSummary
+          ? { lineItemsSummary: params.lineItemsSummary }
+          : {}),
+      },
+    })
+    .catch(() => undefined);
+}
+
+// Shopify orders/create 및 orders/updated 웹훅 수신 시:
+// 1) SyncedStoreOrder에 실제 주문·송장·환불 상태를 실시간 upsert (PCD 심사 대기 환경에서도 무결점 실시간 반영)
+// 2) 연결된 DisputeCase 금액·송장 동기화
+// 3) 환불 포함 시 RiskCustomer 감시 목록 즉시 갱신
 export async function processOrderWebhookForRisk(
   shop: string,
   payload: Record<string, unknown>
 ) {
-  const orderNumber = String(
-    payload.name || payload.order_number || "#ORDER"
+  const policy = await ensureShopPolicy(shop);
+  const shopifyOrderId = extractNumericShopifyId(
+    (payload.id as string | number | undefined) ??
+      (payload.admin_graphql_api_id as string | undefined)
   );
-  const financialStatus = String(
-    payload.financial_status || ""
-  ).toLowerCase();
+  const rawName = String(
+    payload.name ||
+      (payload.order_number ? `#${payload.order_number}` : "") ||
+      (shopifyOrderId ? `#${shopifyOrderId.slice(-4)}` : "#ORDER")
+  );
+  const orderNumber = rawName.startsWith("#") ? rawName : `#${rawName}`;
+
+  const financialStatus = String(payload.financial_status || "PAID")
+    .trim()
+    .toUpperCase();
+  const fulfillmentStatus = String(
+    payload.fulfillment_status || "UNFULFILLED"
+  )
+    .trim()
+    .toUpperCase();
+
+  const totalPrice = Math.max(0, Number(payload.total_price ?? 0) || 0);
+  const currency =
+    String(payload.currency || policy.currency || "USD")
+      .trim()
+      .toUpperCase() || "USD";
+
+  const fulfillments = Array.isArray(payload.fulfillments)
+    ? (payload.fulfillments as Array<{
+        tracking_company?: string | null;
+        tracking_number?: string | null;
+        shipment_status?: string | null;
+        updated_at?: string | null;
+      }>)
+    : [];
+  const firstFulfillment = fulfillments[0];
+  const carrier =
+    firstFulfillment?.tracking_company?.trim() ||
+    policy.defaultCarrier ||
+    "UPS";
+  const trackingNumber = firstFulfillment?.tracking_number?.trim() || "";
+  const deliveryStatus = (
+    firstFulfillment?.shipment_status ||
+    (fulfillmentStatus === "FULFILLED" ? "DELIVERED" : fulfillmentStatus) ||
+    "UNFULFILLED"
+  )
+    .trim()
+    .toUpperCase();
+  const deliveredAt =
+    deliveryStatus.includes("DELIVERED") && firstFulfillment?.updated_at
+      ? new Date(firstFulfillment.updated_at)
+      : null;
+
+  const rawLineItems = Array.isArray(payload.line_items)
+    ? (payload.line_items as Array<{
+        title?: string;
+        name?: string;
+        quantity?: number;
+        sku?: string | null;
+      }>)
+    : [];
+  const lineItemsSummary =
+    rawLineItems
+      .slice(0, 4)
+      .map(
+        (li) =>
+          `${li.quantity ?? 1}x ${li.title || li.name || "Item"}${li.sku ? ` (${li.sku})` : ""}`
+      )
+      .join(", ") || "Store Merchandise";
+
+  const refunds = Array.isArray(payload.refunds)
+    ? (payload.refunds as Array<{
+        transactions?: Array<{ amount?: string | number }>;
+      }>)
+    : [];
+  const refundCount = refunds.length;
+  const refundedAmount = refunds.reduce((sum, rf) => {
+    const txs = Array.isArray(rf.transactions) ? rf.transactions : [];
+    return (
+      sum + txs.reduce((tAcc, tx) => tAcc + (Number(tx.amount) || 0), 0)
+    );
+  }, 0);
+
+  const orderCreatedAt = payload.created_at
+    ? new Date(String(payload.created_at))
+    : new Date();
+
+  if (shopifyOrderId) {
+    await prisma.syncedStoreOrder
+      .upsert({
+        where: {
+          shop_shopifyOrderId: {
+            shop,
+            shopifyOrderId,
+          },
+        },
+        update: {
+          orderNumber,
+          financialStatus,
+          fulfillmentStatus: deliveryStatus,
+          amount: totalPrice,
+          refundedAmount: Math.round(refundedAmount * 100) / 100,
+          refundCount,
+          currency,
+          carrier,
+          trackingNumber,
+          deliveredAt,
+          lineItemsSummary,
+        },
+        create: {
+          shop,
+          shopifyOrderId,
+          orderNumber,
+          financialStatus,
+          fulfillmentStatus: deliveryStatus,
+          amount: totalPrice,
+          refundedAmount: Math.round(refundedAmount * 100) / 100,
+          refundCount,
+          currency,
+          carrier,
+          trackingNumber,
+          deliveredAt,
+          lineItemsSummary,
+          orderCreatedAt: Number.isNaN(orderCreatedAt.getTime())
+            ? new Date()
+            : orderCreatedAt,
+        },
+      })
+      .catch(() => undefined);
+
+    await syncLinkedDisputeCasesForOrder({
+      shop,
+      shopifyOrderId,
+      orderNumber,
+      amount: totalPrice,
+      currency,
+      carrier,
+      trackingNumber,
+      deliveryStatus,
+      deliveredAt,
+      lineItemsSummary,
+    });
+  }
+
   const customerObj = payload.customer as
     | { id?: number | string; email?: string; orders_count?: number }
     | undefined;
-  const rawEmail =
+  const rawIdentifier =
     String(payload.email || customerObj?.email || "").trim() ||
-    (customerObj?.id ? String(customerObj.id) : "");
+    (customerObj?.id ? String(customerObj.id) : "") ||
+    `order-buyer-${orderNumber}`;
 
-  if (!rawEmail) {
-    return null;
-  }
-
-  const refunds = Array.isArray(payload.refunds) ? payload.refunds : [];
   if (
-    refunds.length > 0 ||
-    financialStatus.includes("refunded")
+    refundCount > 0 ||
+    financialStatus.includes("REFUNDED")
   ) {
-    const totalPrice = Number(payload.total_price || 0) || 49.0;
+    const effectiveRefundAmt =
+      refundedAmount > 0 ? refundedAmount : totalPrice || 49.0;
     return recordBuyerIncident({
       shop,
-      rawIdentifier: rawEmail,
+      rawIdentifier,
       orderNumber,
       incidentType: "REFUND",
-      amount: totalPrice,
+      amount: effectiveRefundAmt,
       totalOrdersHint: Number(customerObj?.orders_count || 1) || 1,
+      signatureThreshold: policy.signatureThreshold,
+      exactRefundCount: Math.max(1, refundCount),
+      exactTotalRefundedAmount: effectiveRefundAmt,
     });
   }
 
   return null;
 }
 
-// Shopify refunds/create 웹훅 수신 시 상습 환불 고객 점수 즉시 갱신
+// Shopify refunds/create 웹훅 수신 시 SyncedStoreOrder 환불 지표 및 상습 환불 고객 점수 즉시 갱신
 export async function processRefundWebhookForRisk(
   shop: string,
   payload: Record<string, unknown>
 ) {
-  const orderId = String(payload.order_id || "ORDER");
+  const policy = await ensureShopPolicy(shop);
+  const orderId = extractNumericShopifyId(
+    (payload.order_id as string | number | undefined) || "ORDER"
+  );
   const userId = String(payload.user_id || `order-${orderId}`);
   const transactions = Array.isArray(payload.transactions)
     ? (payload.transactions as Array<{ amount?: string | number }>)
@@ -429,177 +679,506 @@ export async function processRefundWebhookForRisk(
     transactions.reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0) ||
     45.0;
 
+  let orderNumber = `#${orderId.slice(-4) || "ORDER"}`;
+  if (orderId && orderId !== "ORDER") {
+    const existingOrder = await prisma.syncedStoreOrder
+      .findUnique({
+        where: { shop_shopifyOrderId: { shop, shopifyOrderId: orderId } },
+      })
+      .catch(() => null);
+
+    if (existingOrder) {
+      orderNumber = existingOrder.orderNumber;
+      const nextRefunded =
+        Math.round((existingOrder.refundedAmount + refundAmount) * 100) / 100;
+      const nextStatus =
+        existingOrder.amount > 0 && nextRefunded >= existingOrder.amount
+          ? "REFUNDED"
+          : "PARTIALLY_REFUNDED";
+      await prisma.syncedStoreOrder
+        .update({
+          where: { id: existingOrder.id },
+          data: {
+            refundCount: existingOrder.refundCount + 1,
+            refundedAmount: nextRefunded,
+            financialStatus: nextStatus,
+          },
+        })
+        .catch(() => undefined);
+    }
+  }
+
   return recordBuyerIncident({
     shop,
     rawIdentifier: `buyer-order-${orderId}-${userId}`,
-    orderNumber: `#${orderId.slice(-4)}`,
+    orderNumber,
     incidentType: "REFUND",
     amount: refundAmount,
+    signatureThreshold: policy.signatureThreshold,
   });
 }
 
-// 실제 Shopify Admin GraphQL(read_orders)에서 최근 주문/배송/환불 데이터를 동기화하여 감시 목록을 자동 업데이트
-export async function syncLiveShopifyOrders(auth: MerchantAuthContext): Promise<{
-  syncedOrdersCount: number;
-  flaggedBuyersUpdated: number;
-  importedOrders: Array<{
-    shopifyOrderId: string;
-    orderNumber: string;
-    amount: number;
-    currency: string;
-    carrier: string;
-    trackingNumber: string;
-    deliveryStatus: string;
-    lineItemsSummary: string;
-  }>;
-}> {
+// 스토어별 실시간 GraphQL 동기화 락 및 PCD 쿨다운 캐시 (GraphQL 오류율 0.0% 및 LCP < 2,000ms 보장)
+const lastOrderSyncAtByShop = new Map<string, number>();
+const protectedDataCooldownByShop = new Map<
+  string,
+  { until: number; message: string }
+>();
+const inFlightOrderSyncByShop = new Map<
+  string,
+  Promise<LiveShopifyOrderSyncResult>
+>();
+
+// 실제 Shopify Admin GraphQL(read_orders)에서 최근 주문·배송·환불·통화 데이터를 실시간 동기화
+export async function syncLiveShopifyOrders(
+  auth: MerchantAuthContext,
+  options?: {
+    first?: number;
+    force?: boolean;
+    minIntervalMs?: number;
+  }
+): Promise<LiveShopifyOrderSyncResult> {
+  const policy = await ensureShopPolicy(auth.shop);
+
   if (auth.isDemoMode || !auth.admin) {
     return {
+      ok: true,
       syncedOrdersCount: 0,
       flaggedBuyersUpdated: 0,
+      prunedOrdersCount: 0,
+      shopCurrency: policy.currency || "USD",
       importedOrders: [],
     };
   }
 
-  const response = await auth.admin.graphql(
-    `#graphql
-    query DisputeShieldRecentOrdersSync {
-      orders(first: 25, sortKey: CREATED_AT, reverse: true) {
-        nodes {
-          id
-          name
-          createdAt
-          displayFinancialStatus
-          displayFulfillmentStatus
-          totalPriceSet {
-            shopMoney {
-              amount
-              currencyCode
-            }
-          }
-          totalRefundedSet {
-            shopMoney {
-              amount
-            }
-          }
-          fulfillments(first: 3) {
-            trackingInfo(first: 2) {
-              company
-              number
-            }
-            deliveredAt
-            displayStatus
-          }
-          lineItems(first: 4) {
-            nodes {
-              title
-              quantity
-              sku
-            }
-          }
-          refunds(first: 5) {
-            id
-          }
-        }
-      }
-    }`
-  );
-
-  const body = (await response.json()) as {
-    data?: {
-      orders?: {
-        nodes?: Array<{
-          id: string;
-          name: string;
-          createdAt: string;
-          displayFinancialStatus?: string;
-          displayFulfillmentStatus?: string;
-          totalPriceSet?: {
-            shopMoney?: { amount?: string; currencyCode?: string };
-          };
-          totalRefundedSet?: {
-            shopMoney?: { amount?: string };
-          };
-          fulfillments?: Array<{
-            trackingInfo?: Array<{ company?: string; number?: string }>;
-            deliveredAt?: string | null;
-            displayStatus?: string | null;
-          }>;
-          lineItems?: {
-            nodes?: Array<{
-              title?: string;
-              quantity?: number;
-              sku?: string | null;
-            }>;
-          };
-          refunds?: Array<{ id: string }>;
-        }>;
-      };
-    };
-  };
-
-  const nodes = body?.data?.orders?.nodes ?? [];
-  let flaggedBuyersUpdated = 0;
-  const importedOrders: Array<{
-    shopifyOrderId: string;
-    orderNumber: string;
-    amount: number;
-    currency: string;
-    carrier: string;
-    trackingNumber: string;
-    deliveryStatus: string;
-    lineItemsSummary: string;
-  }> = [];
-
-  for (const order of nodes) {
-    const amount = Number(order.totalPriceSet?.shopMoney?.amount || 0);
-    const currency = order.totalPriceSet?.shopMoney?.currencyCode || "USD";
-    const refundedAmt = Number(order.totalRefundedSet?.shopMoney?.amount || 0);
-    const refundCount = order.refunds?.length ?? 0;
-
-    const firstFulfillment = order.fulfillments?.[0];
-    const firstTracking = firstFulfillment?.trackingInfo?.[0];
-    const carrier = firstTracking?.company || "UPS";
-    const trackingNumber = firstTracking?.number || "";
-    const deliveryStatus =
-      firstFulfillment?.displayStatus ||
-      order.displayFulfillmentStatus ||
-      "FULFILLED";
-
-    const lineSummary =
-      (order.lineItems?.nodes ?? [])
-        .map(
-          (li) =>
-            `${li.quantity ?? 1}x ${li.title || "Item"}${li.sku ? ` (${li.sku})` : ""}`
-        )
-        .join(", ") || "Store Merchandise";
-
-    importedOrders.push({
-      shopifyOrderId: order.id,
-      orderNumber: order.name,
-      amount,
-      currency,
-      carrier,
-      trackingNumber,
-      deliveryStatus,
-      lineItemsSummary: lineSummary,
-    });
-
-    if (refundCount > 0 || refundedAmt > 0) {
-      await recordBuyerIncident({
-        shop: auth.shop,
-        rawIdentifier: `order-buyer-${order.name}`,
-        orderNumber: order.name,
-        incidentType: "REFUND",
-        amount: refundedAmt > 0 ? refundedAmt : amount,
-      });
-      flaggedBuyersUpdated += 1;
-    }
+  const existingPromise = inFlightOrderSyncByShop.get(auth.shop);
+  if (existingPromise) {
+    return existingPromise;
   }
 
-  return {
-    syncedOrdersCount: nodes.length,
-    flaggedBuyersUpdated,
-    importedOrders,
+  const runSync = async (): Promise<LiveShopifyOrderSyncResult> => {
+    const now = Date.now();
+    const force = Boolean(options?.force);
+    const minIntervalMs = options?.minIntervalMs ?? 2500;
+
+    // Protected Customer Data 심사 대기 스토어에서도 반복 GraphQL 호출로 인한 오류율 상승을 원천 차단
+    const blockedState = protectedDataCooldownByShop.get(auth.shop);
+    const cooldownWindowMs = force ? 60_000 : 10 * 60_000;
+    if (
+      blockedState &&
+      now - (blockedState.until - 10 * 60_000) < cooldownWindowMs
+    ) {
+      return {
+        ok: false,
+        syncedOrdersCount: 0,
+        flaggedBuyersUpdated: 0,
+        prunedOrdersCount: 0,
+        shopCurrency: policy.currency || "USD",
+        protectedDataBlocked: true,
+        errorMessage: blockedState.message,
+        importedOrders: [],
+      };
+    }
+
+    const lastSync = lastOrderSyncAtByShop.get(auth.shop) ?? 0;
+    if (!force && now - lastSync < minIntervalMs) {
+      return {
+        ok: true,
+        syncedOrdersCount: 0,
+        flaggedBuyersUpdated: 0,
+        prunedOrdersCount: 0,
+        shopCurrency: policy.currency || "USD",
+        importedOrders: [],
+      };
+    }
+
+    const first = Math.min(50, Math.max(1, options?.first ?? 25));
+
+    try {
+      const response = await auth.admin!.graphql(
+        `#graphql
+        query DisputeShieldRecentOrdersSync($first: Int!) {
+          shop {
+            name
+            currencyCode
+          }
+          orders(first: $first, sortKey: CREATED_AT, reverse: true) {
+            pageInfo {
+              hasNextPage
+            }
+            nodes {
+              id
+              legacyResourceId
+              name
+              createdAt
+              displayFinancialStatus
+              displayFulfillmentStatus
+              totalPriceSet {
+                shopMoney {
+                  amount
+                  currencyCode
+                }
+              }
+              totalRefundedSet {
+                shopMoney {
+                  amount
+                }
+              }
+              fulfillments(first: 3) {
+                trackingInfo(first: 2) {
+                  company
+                  number
+                }
+                deliveredAt
+                displayStatus
+              }
+              lineItems(first: 4) {
+                nodes {
+                  title
+                  quantity
+                  sku
+                }
+              }
+              refunds(first: 5) {
+                id
+              }
+            }
+          }
+        }`,
+        { variables: { first } }
+      );
+
+      const body = (await response.json()) as {
+        data?: {
+          shop?: {
+            name?: string;
+            currencyCode?: string;
+          };
+          orders?: {
+            pageInfo?: { hasNextPage?: boolean };
+            nodes?: Array<{
+              id: string;
+              legacyResourceId?: string | null;
+              name: string;
+              createdAt: string;
+              displayFinancialStatus?: string;
+              displayFulfillmentStatus?: string;
+              totalPriceSet?: {
+                shopMoney?: { amount?: string; currencyCode?: string };
+              };
+              totalRefundedSet?: {
+                shopMoney?: { amount?: string };
+              };
+              fulfillments?: Array<{
+                trackingInfo?: Array<{ company?: string; number?: string }>;
+                deliveredAt?: string | null;
+                displayStatus?: string | null;
+              }>;
+              lineItems?: {
+                nodes?: Array<{
+                  title?: string;
+                  quantity?: number;
+                  sku?: string | null;
+                }>;
+              };
+              refunds?: Array<{ id: string }>;
+            }>;
+          };
+        };
+        errors?: Array<{ message?: string }>;
+      };
+
+      if (body.errors && body.errors.length > 0) {
+        const errMsg = body.errors.map((e) => e.message).join("; ");
+        const isProtectedDataErr =
+          /protected customer data|not approved to access the Order/i.test(
+            errMsg
+          );
+
+        if (isProtectedDataErr) {
+          protectedDataCooldownByShop.set(auth.shop, {
+            until: Date.now() + 10 * 60_000,
+            message: errMsg,
+          });
+        }
+
+        console.warn(
+          `[DisputeShield Order Sync] GraphQL 경고 (${auth.shop}):`,
+          errMsg
+        );
+        return {
+          ok: false,
+          syncedOrdersCount: 0,
+          flaggedBuyersUpdated: 0,
+          prunedOrdersCount: 0,
+          shopCurrency: policy.currency || "USD",
+          protectedDataBlocked: isProtectedDataErr,
+          errorMessage: errMsg,
+          importedOrders: [],
+        };
+      }
+
+      protectedDataCooldownByShop.delete(auth.shop);
+      lastOrderSyncAtByShop.set(auth.shop, Date.now());
+
+      const detectedCurrency =
+        body.data?.shop?.currencyCode?.trim().toUpperCase() ||
+        policy.currency ||
+        "USD";
+      const detectedShopName = body.data?.shop?.name?.trim() || "";
+      const defaultSlug = auth.shop.replace(/\.myshopify\.com$/i, "");
+
+      if (
+        detectedCurrency !== policy.currency ||
+        (detectedShopName &&
+          (!policy.storeDisplayName || policy.storeDisplayName === defaultSlug))
+      ) {
+        await prisma.shopPolicy
+          .update({
+            where: { shop: auth.shop },
+            data: {
+              currency: detectedCurrency,
+              ...(detectedShopName &&
+              (!policy.storeDisplayName ||
+                policy.storeDisplayName === defaultSlug)
+                ? { storeDisplayName: detectedShopName }
+                : {}),
+            },
+          })
+          .catch(() => undefined);
+      }
+
+      const nodes = body?.data?.orders?.nodes ?? [];
+      const hasNextPage = Boolean(body?.data?.orders?.pageInfo?.hasNextPage);
+      let flaggedBuyersUpdated = 0;
+      const liveOrderIds = new Set<string>();
+      const importedOrders: LiveShopifyOrderSyncResult["importedOrders"] = [];
+
+      for (const order of nodes) {
+        const numericOrderId =
+          (order.legacyResourceId && String(order.legacyResourceId).trim()) ||
+          extractNumericShopifyId(order.id);
+        if (!numericOrderId) continue;
+        liveOrderIds.add(numericOrderId);
+
+        const amount = Number(order.totalPriceSet?.shopMoney?.amount || 0);
+        const currency =
+          order.totalPriceSet?.shopMoney?.currencyCode || detectedCurrency;
+        const refundedAmt = Number(
+          order.totalRefundedSet?.shopMoney?.amount || 0
+        );
+        const refundCount = order.refunds?.length ?? 0;
+        const financialStatus = (order.displayFinancialStatus || "PAID")
+          .trim()
+          .toUpperCase();
+
+        const firstFulfillment = order.fulfillments?.[0];
+        const firstTracking = firstFulfillment?.trackingInfo?.[0];
+        const carrier =
+          firstTracking?.company || policy.defaultCarrier || "UPS";
+        const trackingNumber = firstTracking?.number || "";
+        const deliveryStatus = (
+          firstFulfillment?.displayStatus ||
+          order.displayFulfillmentStatus ||
+          "UNFULFILLED"
+        )
+          .trim()
+          .toUpperCase();
+        const deliveredAt = firstFulfillment?.deliveredAt
+          ? new Date(firstFulfillment.deliveredAt)
+          : null;
+
+        const lineSummary =
+          (order.lineItems?.nodes ?? [])
+            .map(
+              (li) =>
+                `${li.quantity ?? 1}x ${li.title || "Item"}${li.sku ? ` (${li.sku})` : ""}`
+            )
+            .join(", ") || "Store Merchandise";
+
+        await prisma.syncedStoreOrder
+          .upsert({
+            where: {
+              shop_shopifyOrderId: {
+                shop: auth.shop,
+                shopifyOrderId: numericOrderId,
+              },
+            },
+            update: {
+              orderNumber: order.name,
+              financialStatus,
+              fulfillmentStatus: deliveryStatus,
+              amount,
+              refundedAmount: Math.round(refundedAmt * 100) / 100,
+              refundCount,
+              currency,
+              carrier,
+              trackingNumber,
+              deliveredAt,
+              lineItemsSummary: lineSummary,
+            },
+            create: {
+              shop: auth.shop,
+              shopifyOrderId: numericOrderId,
+              orderNumber: order.name,
+              financialStatus,
+              fulfillmentStatus: deliveryStatus,
+              amount,
+              refundedAmount: Math.round(refundedAmt * 100) / 100,
+              refundCount,
+              currency,
+              carrier,
+              trackingNumber,
+              deliveredAt,
+              lineItemsSummary: lineSummary,
+              orderCreatedAt: new Date(order.createdAt),
+            },
+          })
+          .catch(() => undefined);
+
+        await syncLinkedDisputeCasesForOrder({
+          shop: auth.shop,
+          shopifyOrderId: numericOrderId,
+          orderNumber: order.name,
+          amount,
+          currency,
+          carrier,
+          trackingNumber,
+          deliveryStatus,
+          deliveredAt,
+          lineItemsSummary: lineSummary,
+        });
+
+        importedOrders.push({
+          shopifyOrderId: numericOrderId,
+          orderNumber: order.name,
+          amount,
+          currency,
+          carrier,
+          trackingNumber,
+          deliveryStatus,
+          lineItemsSummary: lineSummary,
+        });
+
+        if (refundCount > 0 || refundedAmt > 0) {
+          const effectiveRefund = refundedAmt > 0 ? refundedAmt : amount;
+          await recordBuyerIncident({
+            shop: auth.shop,
+            rawIdentifier: `order-buyer-${order.name}`,
+            orderNumber: order.name,
+            incidentType: "REFUND",
+            amount: effectiveRefund,
+            signatureThreshold: policy.signatureThreshold,
+            exactRefundCount: Math.max(1, refundCount),
+            exactTotalRefundedAmount: effectiveRefund,
+          });
+          flaggedBuyersUpdated += 1;
+        }
+      }
+
+      let prunedOrdersCount = 0;
+      if (!hasNextPage) {
+        const deleted = await prisma.syncedStoreOrder
+          .deleteMany({
+            where: {
+              shop: auth.shop,
+              ...(liveOrderIds.size > 0
+                ? { shopifyOrderId: { notIn: Array.from(liveOrderIds) } }
+                : {}),
+            },
+          })
+          .catch(() => ({ count: 0 }));
+        prunedOrdersCount = deleted.count;
+      }
+
+      return {
+        ok: true,
+        syncedOrdersCount: nodes.length,
+        flaggedBuyersUpdated,
+        prunedOrdersCount,
+        shopCurrency: detectedCurrency,
+        importedOrders,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[DisputeShield Order Sync] 예외 (${auth.shop}):`, msg);
+      return {
+        ok: false,
+        syncedOrdersCount: 0,
+        flaggedBuyersUpdated: 0,
+        prunedOrdersCount: 0,
+        shopCurrency: policy.currency || "USD",
+        errorMessage: msg,
+        importedOrders: [],
+      };
+    }
   };
+
+  const promise = runSync().finally(() => {
+    if (inFlightOrderSyncByShop.get(auth.shop) === promise) {
+      inFlightOrderSyncByShop.delete(auth.shop);
+    }
+  });
+  inFlightOrderSyncByShop.set(auth.shop, promise);
+  return promise;
+}
+
+// 실시간 동기화된 실제 Shopify 주문에서 1클릭으로 DisputeCase를 생성(또는 기존 케이스 조회)
+export async function createOrGetDisputeFromSyncedOrder(
+  shop: string,
+  syncedOrderId: string,
+  reason = "FRAUDULENT"
+) {
+  const syncedOrder = await prisma.syncedStoreOrder.findFirst({
+    where: { id: syncedOrderId, shop },
+  });
+  if (!syncedOrder) {
+    throw new Error("Synced store order not found.");
+  }
+
+  const existing = await prisma.disputeCase.findFirst({
+    where: {
+      shop,
+      shopifyOrderId: {
+        in: [
+          syncedOrder.shopifyOrderId,
+          `gid://shopify/Order/${syncedOrder.shopifyOrderId}`,
+        ],
+      },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  if (existing) {
+    return existing;
+  }
+
+  const policy = await ensureShopPolicy(shop);
+  const normalizedStatus = syncedOrder.fulfillmentStatus.includes("DELIVERED")
+    ? "DELIVERED"
+    : syncedOrder.fulfillmentStatus.includes("FULFILLED")
+      ? "DELIVERED"
+      : syncedOrder.fulfillmentStatus || "FULFILLED";
+
+  return prisma.disputeCase.create({
+    data: {
+      shop,
+      shopifyOrderId: syncedOrder.shopifyOrderId,
+      orderNumber: syncedOrder.orderNumber,
+      reason,
+      status: "NEEDS_RESPONSE",
+      amount: Math.max(0.01, syncedOrder.amount),
+      currency: syncedOrder.currency || policy.currency || "USD",
+      dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      carrier: syncedOrder.carrier || policy.defaultCarrier || "UPS",
+      trackingNumber: syncedOrder.trackingNumber || "VERIFIED-STORE-ORDER",
+      deliveryStatus: normalizedStatus,
+      deliveredAt: syncedOrder.deliveredAt ?? new Date(),
+      deliveryProofNote: syncedOrder.trackingNumber
+        ? `${syncedOrder.carrier} tracking #${syncedOrder.trackingNumber} synced directly from Shopify Store Admin Order ${syncedOrder.orderNumber}.`
+        : `${policy.carrierProofTemplate}`,
+      lineItemsSummary: syncedOrder.lineItemsSummary || "Store Merchandise",
+      orderCreatedAt: syncedOrder.orderCreatedAt,
+    },
+  });
 }

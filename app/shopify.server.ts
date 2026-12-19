@@ -41,7 +41,8 @@ export function resolveProductionAppUrl(): string {
         host === "onrender.com" ||
         host === "www.onrender.com" ||
         host === "localhost" ||
-        host === "127.0.0.1"
+        host === "127.0.0.1" ||
+        host.endsWith("example.com")
       ) {
         return fallbackRenderUrl.replace(/\/+$/, "");
       }
@@ -60,6 +61,7 @@ export function resolveProductionAppUrl(): string {
         host === "127.0.0.1" ||
         host === "onrender.com" ||
         host === "www.onrender.com" ||
+        host.endsWith("example.com") ||
         host.includes("your-app")
       ) {
         isInvalidOrPlaceholder = true;
@@ -159,3 +161,57 @@ export const unauthenticated = shopify.unauthenticated;
 export const login = shopify.login;
 export const registerWebhooks = shopify.registerWebhooks;
 export const sessionStorage = shopify.sessionStorage;
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __dsRuntimeInitialized: boolean | undefined;
+}
+
+// 프로덕션 서버 기동 즉시:
+// 1) DB에 남아 있던 모든 구형 비만료(non-expiring) 오프라인 토큰을 전수 폐기하여
+//    Shopify Dev Dashboard의 '지원 중단된 오프라인 토큰 / API 요청 차단됨' 경고를 원천 제거하고 만료형 토큰(refreshToken 포함)만 사용하도록 강제
+// 2) Render 15분 비활성 슬립으로 인한 Shopify 5초 웹훅 타임아웃(6,000ms)을 방지하기 위해 4분 주기 Keep-Warm 하트비트 유지
+if (
+  process.env.NODE_ENV === "production" &&
+  !process.env.VITEST &&
+  !global.__dsRuntimeInitialized
+) {
+  global.__dsRuntimeInitialized = true;
+
+  prisma.session
+    .deleteMany({
+      where: {
+        isOnline: false,
+        expires: null,
+        refreshToken: null,
+      },
+    })
+    .then((res) => {
+      if (res.count > 0) {
+        console.log(
+          `[DisputeShield Startup] Purged ${res.count} deprecated non-expiring offline session(s) from database.`
+        );
+      }
+    })
+    .catch(() => undefined);
+
+  const keepWarmTargets = Array.from(
+    new Set([
+      `${resolvedAppUrl}/api/health`,
+      "https://disputeshield-pro.onrender.com/api/health",
+    ])
+  ).filter((u) => u.startsWith("https://"));
+
+  const timer = setInterval(() => {
+    for (const target of keepWarmTargets) {
+      fetch(target, {
+        method: "GET",
+        headers: { "User-Agent": "DisputeShield-SelfWarm/1.0" },
+      }).catch(() => undefined);
+    }
+  }, 4 * 60 * 1000);
+
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+}

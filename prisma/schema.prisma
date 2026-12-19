@@ -111,3 +111,27 @@ model RiskCustomer {
   @@unique([shop, customerKey])
   @@index([shop, riskLevel])
 }
+
+// 실시간 Shopify 스토어 주문·송장·환불 동기화 레코드 (원본 고객 PII 미저장, 웹훅 및 Admin GraphQL 양방향 실시간 연동)
+model SyncedStoreOrder {
+  id                String    @id @default(cuid())
+  shop              String
+  shopifyOrderId    String
+  orderNumber       String
+  financialStatus   String    @default("PAID")
+  fulfillmentStatus String    @default("UNFULFILLED")
+  amount            Float     @default(0)
+  refundedAmount    Float     @default(0)
+  refundCount       Int       @default(0)
+  currency          String    @default("USD")
+  carrier           String    @default("UPS")
+  trackingNumber    String    @default("")
+  deliveredAt       DateTime?
+  lineItemsSummary  String    @default("")
+  orderCreatedAt    DateTime  @default(now())
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([shop, shopifyOrderId])
+  @@index([shop, orderCreatedAt])
+}
