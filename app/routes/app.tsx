@@ -1,7 +1,8 @@
-import { useCallback, useEffect } from "react";
+import { useEffect } from "react";
 import type { HeadersFunction, LoaderFunctionArgs } from "@remix-run/node";
 import { json } from "@remix-run/node";
 import {
+  Link,
   Outlet,
   useLoaderData,
   useLocation,
@@ -64,6 +65,8 @@ export function preserveEmbeddedSearch(
   const current = new URLSearchParams(currentSearch);
   const next = new URLSearchParams(inlineQuery || "");
 
+  // 만료성 토큰(id_token, hmac, timestamp)이나 Remix 내부(_data, _index)는 절대 복사하지 않고
+  // 영속 임베디드 식별자(shop, host, embedded, locale)만 안전하게 유지
   for (const key of ["shop", "host", "embedded", "locale"]) {
     const value = current.get(key);
     if (value && !next.has(key)) {
@@ -101,6 +104,79 @@ export function preserveEmbeddedSearch(
   return qs ? `${basePath}?${qs}` : basePath;
 }
 
+/**
+ * App Bridge v4 최신 서명된 idToken을 명시적으로 첨부하여 공식 PDF 바이너리를 다운로드하고,
+ * Content-Type이 application/pdf인지 검증하여 HTML 바운스 파일 오다운로드를 원천 차단합니다.
+ */
+export async function downloadAuthenticatedEvidencePdf(
+  disputeId: string,
+  orderNum: string,
+  currentSearch: string
+): Promise<void> {
+  let freshToken = "";
+  if (typeof window !== "undefined") {
+    try {
+      const win = window as unknown as {
+        shopify?: { idToken?: () => Promise<string> };
+      };
+      if (typeof win.shopify?.idToken === "function") {
+        freshToken = await Promise.race([
+          win.shopify.idToken(),
+          new Promise<string>((resolve) =>
+            setTimeout(() => resolve(""), 2000)
+          ),
+        ]);
+      }
+    } catch {
+      freshToken = "";
+    }
+  }
+
+  const targetUrl = preserveEmbeddedSearch(
+    `/api/disputes/${disputeId}/pdf`,
+    currentSearch,
+    freshToken ? { id_token: freshToken } : undefined
+  );
+
+  const reqHeaders: Record<string, string> = {
+    Accept: "application/pdf",
+  };
+  if (freshToken) {
+    reqHeaders.Authorization = `Bearer ${freshToken}`;
+  }
+
+  const resp = await fetch(targetUrl, {
+    method: "GET",
+    headers: reqHeaders,
+  });
+
+  if (!resp.ok) {
+    throw new Error(`PDF generation failed (HTTP ${resp.status})`);
+  }
+
+  const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+  if (!contentType.includes("application/pdf")) {
+    throw new Error(
+      "Session token refresh in progress — please click Download PDF once more."
+    );
+  }
+
+  const blob = await resp.blob();
+  if (blob.size < 500) {
+    throw new Error("Generated PDF payload was unexpectedly empty.");
+  }
+
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  const cleanOrder = orderNum.replace(/[^a-zA-Z0-9_-]/g, "");
+  link.href = blobUrl;
+  link.download = `DisputeShield-Evidence-Order-${cleanOrder || disputeId.slice(-6)}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+}
+
 export default function EmbeddedAppLayout() {
   const {
     apiKey,
@@ -115,61 +191,58 @@ export default function EmbeddedAppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
 
+  // 1) sessionStorage에 shop/host 저장
+  // 2) Shopify Admin 좌측 NavMenu 클릭(shopify:navigate)으로 쿼리가 비워지거나 60초 후 만료되는 id_token이 URL에 남아 있을 때,
+  //    리로드 없이 history.replaceState로 깨끗한 ?shop=...&host=...&embedded=1 상태를 항상 유지
   useEffect(() => {
-    if (isEmbedded && shop) {
-      try {
-        window.sessionStorage.setItem("ds_embedded_shop", shop);
-        if (host) {
-          window.sessionStorage.setItem("ds_embedded_host", host);
-        }
-      } catch {
-        // 스토리지 비활성 환경 무시
-      }
+    if (!isEmbedded || !shop || typeof window === "undefined") {
+      return;
     }
-  }, [isEmbedded, shop, host]);
 
-  // App Bridge v4에서 최신 서명된 id_token을 즉시 발급받아 클라이언트 라우팅 쿼리에 첨부함으로써
-  // /auth/session-token 바운스 리다이렉트 없이 모든 서브 라우트(/app/risk, /app/settings, /app/billing)를 단번에 로드합니다.
-  const navigateWithSessionToken = useCallback(
-    async (targetPath: string) => {
-      let freshToken = "";
-      if (isEmbedded && typeof window !== "undefined") {
-        try {
-          const win = window as unknown as {
-            shopify?: { idToken?: () => Promise<string> };
-          };
-          if (typeof win.shopify?.idToken === "function") {
-            freshToken = await Promise.race([
-              win.shopify.idToken(),
-              new Promise<string>((resolve) =>
-                setTimeout(() => resolve(""), 1200)
-              ),
-            ]);
-          }
-        } catch {
-          freshToken = "";
+    try {
+      window.sessionStorage.setItem("ds_embedded_shop", shop);
+      if (host) {
+        window.sessionStorage.setItem("ds_embedded_host", host);
+      }
+    } catch {
+      // 스토리지 비활성 환경 무시
+    }
+
+    try {
+      const url = new URL(window.location.href);
+      let changed = false;
+
+      if (!url.searchParams.get("shop")) {
+        url.searchParams.set("shop", shop);
+        changed = true;
+      }
+      if (host && !url.searchParams.get("host")) {
+        url.searchParams.set("host", host);
+        changed = true;
+      }
+      if (!url.searchParams.get("embedded")) {
+        url.searchParams.set("embedded", "1");
+        changed = true;
+      }
+      // 초기 부팅 이후 URL에 남은 단기 id_token / hmac을 정리하여 60초 경과 후 F5 새로고침이나 revalidate 시 만료 토큰 충돌 방지
+      for (const ephemeral of ["id_token", "hmac", "timestamp", "session"]) {
+        if (url.searchParams.has(ephemeral)) {
+          url.searchParams.delete(ephemeral);
+          changed = true;
         }
       }
 
-      navigate(
-        preserveEmbeddedSearch(targetPath, location.search, {
-          shop,
-          host,
-          ...(isEmbedded ? { embedded: "1" } : {}),
-          ...(freshToken ? { id_token: freshToken } : {}),
-        })
-      );
-    },
-    [isEmbedded, shop, host, location.search, navigate]
-  );
-
-  const handleNavMenuClick = (
-    event: React.MouseEvent<HTMLAnchorElement>,
-    targetPath: string
-  ) => {
-    event.preventDefault();
-    void navigateWithSessionToken(targetPath);
-  };
+      if (changed) {
+        window.history.replaceState(
+          window.history.state,
+          "",
+          `${url.pathname}${url.search}${url.hash}`
+        );
+      }
+    } catch {
+      // URL 조작 예외 무시
+    }
+  }, [isEmbedded, shop, host, location.pathname, location.search]);
 
   const tabs = [
     {
@@ -211,34 +284,15 @@ export default function EmbeddedAppLayout() {
       apiKey={apiKey}
       i18n={polarisTranslations}
     >
-      {/* Shopify Admin 좌측 사이드바 네비게이션 메뉴 */}
+      {/* Shopify Admin 좌측 사이드바 공식 NavMenu (AppProvider의 shopify:navigate 이벤트와 100% 표준 연동) */}
       {isEmbedded && (
         <NavMenu>
-          <a
-            href="/app"
-            rel="home"
-            onClick={(e) => handleNavMenuClick(e, "/app")}
-          >
+          <Link to="/app" rel="home">
             Chargeback Defense
-          </a>
-          <a
-            href="/app/risk"
-            onClick={(e) => handleNavMenuClick(e, "/app/risk")}
-          >
-            Repeat Refunder Watchlist
-          </a>
-          <a
-            href="/app/settings"
-            onClick={(e) => handleNavMenuClick(e, "/app/settings")}
-          >
-            Policy &amp; Proof Settings
-          </a>
-          <a
-            href="/app/billing"
-            onClick={(e) => handleNavMenuClick(e, "/app/billing")}
-          >
-            Plan &amp; Billing
-          </a>
+          </Link>
+          <Link to="/app/risk">Repeat Refunder Watchlist</Link>
+          <Link to="/app/settings">Policy &amp; Proof Settings</Link>
+          <Link to="/app/billing">Plan &amp; Billing</Link>
         </NavMenu>
       )}
 
@@ -274,9 +328,15 @@ export default function EmbeddedAppLayout() {
               <Tabs
                 tabs={tabs}
                 selected={selectedTabIndex}
-                onSelect={(idx) => {
-                  void navigateWithSessionToken(tabs[idx].path);
-                }}
+                onSelect={(idx) =>
+                  navigate(
+                    preserveEmbeddedSearch(tabs[idx].path, location.search, {
+                      shop,
+                      host,
+                      ...(isEmbedded ? { embedded: "1" } : {}),
+                    })
+                  )
+                }
               />
             </Box>
           </div>

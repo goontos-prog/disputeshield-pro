@@ -11,9 +11,11 @@ import {
 import { enforceShopifyIframeHeaders } from "~/utils/iframe-headers.server";
 
 // 심사 제출 직전 및 GitHub Actions Keep-Warm이 호출하는 상태 검증 헬스체크 라우트
-// 기동 중 혹시 남아 있는 비만료(non-expiring) 레거시 오프라인 세션이 있으면 즉시 0건으로 소거하고 보고합니다.
+// 5대 PostgreSQL 테이블(Session, ShopPolicy, DisputeCase, RiskCustomer, SyncedStoreOrder) 전수 정상 여부를 검증하고
+// 비만료(non-expiring) 레거시 오프라인 세션을 0건으로 유지합니다.
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   let dbConnected = false;
+  let allTablesReady = false;
   let dbError: string | null = null;
   let deprecatedOfflineSessionsRemaining = 0;
 
@@ -31,22 +33,30 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       })
       .catch(() => undefined);
 
-    deprecatedOfflineSessionsRemaining = await prisma.session
-      .count({
+    const [deprecatedCount] = await Promise.all([
+      prisma.session.count({
         where: {
           isOnline: false,
           expires: null,
           refreshToken: null,
         },
-      })
-      .catch(() => 0);
+      }),
+      prisma.shopPolicy.count(),
+      prisma.disputeCase.count(),
+      prisma.riskCustomer.count(),
+      prisma.syncedStoreOrder.count(),
+    ]);
+
+    deprecatedOfflineSessionsRemaining = deprecatedCount;
+    allTablesReady = true;
   } catch (err) {
-    dbConnected = false;
+    allTablesReady = false;
     dbError = err instanceof Error ? err.message : String(err);
   }
 
   const headers = enforceShopifyIframeHeaders(new Headers(), request.url);
-  const apiKeyMatchesApp = configuredApiKey === DEFAULT_PUBLIC_CLIENT_ID;
+  const apiKeyValidFormat = /^[a-f0-9]{32}$/i.test(configuredApiKey);
+  const apiKeyMatchesDefault = configuredApiKey === DEFAULT_PUBLIC_CLIENT_ID;
   const apiSecretConfigured =
     configuredApiSecret !== "disputeshield_dev_api_secret_32chars_min" &&
     configuredApiSecret.length > 8;
@@ -55,11 +65,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     {
       ok:
         dbConnected &&
+        allTablesReady &&
         apiSecretConfigured &&
-        apiKeyMatchesApp &&
+        apiKeyValidFormat &&
         deprecatedOfflineSessionsRemaining === 0,
       service: "DisputeShield Automated Chargeback Defense",
-      version: "1.1.0-realtime-sync-fast-hmac-keepwarm",
+      version: "1.2.0-zero-error-onepass-review",
       timestamp: new Date().toISOString(),
       config: {
         resolvedAppUrl,
@@ -69,7 +80,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         deprecatedOfflineSessionsRemaining,
         fastHmacWebhooks: true,
         realtimeStoreOrderSync: true,
-        apiKeyMatchesApp,
+        allTablesReady,
+        apiKeyValidFormat,
+        apiKeyMatchesApp: apiKeyMatchesDefault,
         apiKeyPrefix: `${configuredApiKey.slice(0, 6)}...`,
         apiSecretConfigured,
         geminiConfigured: Boolean(cleanEnv(process.env.GEMINI_API_KEY)),

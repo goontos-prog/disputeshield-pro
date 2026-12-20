@@ -1,9 +1,12 @@
+import { useEffect } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/node";
 import { json } from "@remix-run/node";
 import {
   Form,
   useActionData,
   useLoaderData,
+  useLocation,
+  useNavigate,
   useNavigation,
   useRouteError,
 } from "@remix-run/react";
@@ -29,10 +32,12 @@ import prisma from "~/db.server";
 import {
   authenticateMerchant,
   fetchShopInstallationSnapshot,
+  invalidateShopInstallationSnapshot,
   withDetailedLoaderError,
 } from "~/services/auth.server";
 import { ensureShopPolicy } from "~/services/policy.server";
 import { MONTHLY_PLAN } from "~/shopify.server";
+import { preserveEmbeddedSearch } from "./app";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("BillingLoader", async () => {
@@ -42,7 +47,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const paywallTriggered = url.searchParams.get("paywall") === "required";
 
     // 읽기 전용 스냅샷 조회 (Managed App Pricing 앱에서 GraphQL 오류율 0% 보장)
-    const snapshot = await fetchShopInstallationSnapshot(auth);
+    const snapshot = await fetchShopInstallationSnapshot(auth, {
+      bypassCache: true,
+    });
     const activeSub = snapshot.activeSubscriptions[0];
 
     let activeShopifySubId: string | null = policy.chargeId;
@@ -104,6 +111,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const formData = await request.formData();
     const intent = String(formData.get("intent") || "");
 
+    invalidateShopInstallationSnapshot(auth.shop);
+
     // 1) 7일 무료 체험 즉시 활성화 (개발/심사 스토어 및 로컬 프리뷰 지원)
     if (intent === "start_subscription" || intent === "activate_dev_trial") {
       const trialEndsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
@@ -117,7 +126,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         },
       });
 
-      return auth.redirect("/app?billing=approved");
+      return json({
+        ok: true,
+        navigateToDashboard: true,
+        message: "7-day free trial activated.",
+      });
     }
 
     // 2) 체험 비활성화 / 페이월 리다이렉트 상태 전환
@@ -133,6 +146,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
       return json({
         ok: true,
+        navigateToDashboard: false,
         message:
           "Trial deactivated. Visiting Chargeback Defense, Watchlist, or Policy Settings will now enforce the Subscription Paywall redirect.",
       });
@@ -140,6 +154,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     return json({
       ok: false,
+      navigateToDashboard: false,
       message: "Unknown billing action.",
     });
   });
@@ -157,6 +172,18 @@ export default function BillingPlanPage() {
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
+  const navigate = useNavigate();
+  const location = useLocation();
+
+  useEffect(() => {
+    if (actionData?.navigateToDashboard) {
+      navigate(
+        preserveEmbeddedSearch("/app", location.search, {
+          billing: "approved",
+        })
+      );
+    }
+  }, [actionData, location.search, navigate]);
 
   const isBusy = navigation.state !== "idle";
   const isSubscribed = plan.status === "ACTIVE" || plan.status === "TRIALING";
@@ -182,7 +209,7 @@ export default function BillingPlanPage() {
           </Banner>
         )}
 
-        {actionData?.message && (
+        {actionData?.message && !actionData.navigateToDashboard && (
           <Banner title="Billing Status Updated" tone="info">
             <p>{actionData.message}</p>
           </Banner>

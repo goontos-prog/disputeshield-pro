@@ -38,6 +38,7 @@ import {
   withDetailedLoaderError,
 } from "~/services/auth.server";
 import {
+  clearSimulatedWorkspaceData,
   seedSampleDefenseWorkspace,
   simulateNewChargebackCase,
 } from "~/services/demo-simulator.server";
@@ -53,16 +54,19 @@ import {
 } from "~/services/risk-engine.server";
 import { formatStoreCurrency } from "~/utils/currency";
 import { formatDisputeReasonLabel } from "~/utils/dispute-reasons";
-import { preserveEmbeddedSearch } from "./app";
+import {
+  downloadAuthenticatedEvidencePdf,
+  preserveEmbeddedSearch,
+} from "./app";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("DashboardLoader", async () => {
     const auth = await requireActiveSubscription(request);
 
-    // 대시보드 진입/갱신 시 실제 Shopify 스토어의 주문·송장·환불·통화를 실시간 자동 동기화 (심사 요건 2.1.4 완벽 충족)
+    // 대시보드 진입/갱신 시 실제 Shopify 스토어의 주문·송장·환불·통화를 실시간 초고속 diff 동기화 (심사 요건 2.1.4 완벽 충족)
     const syncResult = await syncLiveShopifyOrders(auth, {
       first: 25,
-      minIntervalMs: 2500,
+      minIntervalMs: 3500,
     });
     const policy = await ensureShopPolicy(auth.shop);
     const url = new URL(request.url);
@@ -144,6 +148,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   });
 };
 
+interface DashboardActionResult {
+  ok: boolean;
+  notice?: string;
+  navigateToDisputeId?: string;
+}
+
 export const action = async ({ request }: ActionFunctionArgs) => {
   return withDetailedLoaderError("DashboardAction", async () => {
     const auth = await requireActiveSubscription(request);
@@ -153,7 +163,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // 1) 심사 및 온보딩 테스트용 현실적인 신규 차지백 시뮬레이션
     if (intent === "simulate_chargeback") {
       const created = await simulateNewChargebackCase(auth.shop);
-      return json({
+      return json<DashboardActionResult>({
         ok: true,
         notice: `Simulated new chargeback on Order ${created.orderNumber} (${formatStoreCurrency(created.amount, created.currency)} — ${created.reason}) with ${created.carrier} tracking #${created.trackingNumber}. Click "Generate Evidence PDF" to draft the rebuttal packet.`,
       });
@@ -162,30 +172,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // 2) 샘플 방어 케이스 일괄 로드
     if (intent === "seed_sample_cases") {
       await seedSampleDefenseWorkspace(auth.shop);
-      return json({
+      return json<DashboardActionResult>({
         ok: true,
         notice:
           "Loaded sample chargeback cases and flagged repeat-refunder watchlist profiles.",
       });
     }
 
-    // 2-b) 시뮬레이션/샘플 케이스만 깔끔히 일괄 삭제 (실제 스토어 주문 케이스 보존)
+    // 2-b) 시뮬레이션/샘플 케이스 및 샘플 감시 목록 해시만 깔끔히 정리 (실제 스토어 주문 100% 보존)
     if (intent === "clear_simulated_cases") {
-      const allCases = await prisma.disputeCase.findMany({
-        where: { shop: auth.shop },
-        select: { id: true, shopifyOrderId: true },
-      });
-      const simIds = allCases
-        .filter((c) => isSimulatedDisputeOrderId(c.shopifyOrderId))
-        .map((c) => c.id);
-      if (simIds.length > 0) {
-        await prisma.disputeCase.deleteMany({
-          where: { id: { in: simIds }, shop: auth.shop },
-        });
-      }
-      return json({
+      const cleared = await clearSimulatedWorkspaceData(auth.shop);
+      return json<DashboardActionResult>({
         ok: true,
-        notice: `Cleared ${simIds.length} simulated test case(s). Real store orders and custom cases remain intact.`,
+        notice: `Cleared ${cleared.clearedDisputes} simulated test case(s) and ${cleared.clearedWatchlist} sample watchlist profile(s). Real store orders remain intact.`,
       });
     }
 
@@ -199,13 +198,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         where: { shop: auth.shop },
       });
       if (syncResult.syncedOrdersCount === 0 && totalDbOrders === 0) {
-        return json({
+        return json<DashboardActionResult>({
           ok: true,
           notice:
             "Connected to Store Admin Orders — 0 store orders placed yet. Place an order in Shopify Admin (auto-syncs in real time) or click 'Simulate New Chargeback' to test immediately.",
         });
       }
-      return json({
+      return json<DashboardActionResult>({
         ok: true,
         notice: `Synced ${Math.max(syncResult.syncedOrdersCount, totalDbOrders)} real store order(s) from Shopify Admin and updated ${syncResult.flaggedBuyersUpdated} repeat-refund watchlist profile(s).`,
       });
@@ -223,7 +222,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (!dispute.rebuttalLetterText) {
         await generateDisputeEvidencePackage(auth.shop, dispute.id);
       }
-      return auth.redirect(`/app/disputes/${dispute.id}?generated=1`);
+      return json<DashboardActionResult>({
+        ok: true,
+        navigateToDisputeId: dispute.id,
+      });
     }
 
     // 4) 실제 셀러가 외부 결제사(Stripe, PayPal, Shopify Payments) 분쟁 건을 직접 등록
@@ -275,20 +277,23 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         });
       }
 
-      return json({
+      return json<DashboardActionResult>({
         ok: true,
         notice: `Created dispute defense case for Order ${created.orderNumber} (${formatStoreCurrency(created.amount, created.currency)}). Click "Generate Evidence PDF" to build your bank-ready rebuttal.`,
       });
     }
 
-    // 5) 1-Click Gemini AI 영문 반박 리포트 생성 후 상세 PDF/인쇄 뷰로 즉시 이동
+    // 5) 1-Click Gemini AI 영문 반박 리포트 생성 후 상세 PDF/인쇄 뷰로 SPA 즉시 전환
     if (intent === "generate_evidence") {
       const disputeId = String(formData.get("disputeId") || "");
       const { dispute } = await generateDisputeEvidencePackage(
         auth.shop,
         disputeId
       );
-      return auth.redirect(`/app/disputes/${dispute.id}?generated=1`);
+      return json<DashboardActionResult>({
+        ok: true,
+        navigateToDisputeId: dispute.id,
+      });
     }
 
     // 6) 분쟁 상태 빠른 업데이트 (WON / SUBMITTED)
@@ -299,13 +304,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         where: { id: disputeId, shop: auth.shop },
         data: { status: nextStatus },
       });
-      return json({
+      return json<DashboardActionResult>({
         ok: true,
         notice: `Updated dispute status to ${nextStatus}.`,
       });
     }
 
-    return json({ ok: false, notice: "Unknown dashboard action." });
+    return json<DashboardActionResult>({
+      ok: false,
+      notice: "Unknown dashboard action.",
+    });
   });
 };
 
@@ -331,8 +339,8 @@ function renderOrderFinancialBadge(status: string) {
   if (upper.includes("PARTIALLY_REFUNDED")) {
     return <Badge tone="warning">Partially Refunded</Badge>;
   }
-  if (upper.includes("REFUNDED")) {
-    return <Badge tone="critical">Refunded</Badge>;
+  if (upper.includes("REFUNDED") || upper === "VOIDED") {
+    return <Badge tone="critical">{upper === "VOIDED" ? "Voided" : "Refunded"}</Badge>;
   }
   if (upper === "PAID") {
     return <Badge tone="success">Paid</Badge>;
@@ -377,7 +385,20 @@ export default function ChargebackDefenseDashboard() {
 
   const isBusy = navigation.state !== "idle";
 
-  // Shopify Admin의 다른 탭에서 신규 주문/송장/환불 발생 시 새로고침 없이 4초 내에 실시간 자동 반영
+  // 증빙 생성 직후 HTTP 302 바운스 없이 순수 Remix SPA 네비게이션으로 상세 뷰 진입
+  useEffect(() => {
+    if (actionData?.navigateToDisputeId) {
+      navigate(
+        preserveEmbeddedSearch(
+          `/app/disputes/${actionData.navigateToDisputeId}`,
+          location.search,
+          { generated: "1" }
+        )
+      );
+    }
+  }, [actionData, location.search, navigate]);
+
+  // Shopify Admin의 다른 탭에서 신규 주문/송장/환불 발생 시 새로고침 없이 4.5초 내에 실시간 자동 반영
   useEffect(() => {
     if (typeof window === "undefined") return;
     const interval = window.setInterval(() => {
@@ -394,29 +415,15 @@ export default function ChargebackDefenseDashboard() {
     return () => window.clearInterval(interval);
   }, [navigation.state, revalidator, showCustomModal, downloadingId]);
 
-  // App Bridge 인증 세션 토큰을 자동 첨부하는 fetch()로 PDF 바이너리를 즉시 다운로드
   async function handleDirectPdfDownload(disputeId: string, orderNum: string) {
     try {
       setDownloadingId(disputeId);
       setDownloadError(null);
-      const targetUrl = preserveEmbeddedSearch(
-        `/api/disputes/${disputeId}/pdf`,
+      await downloadAuthenticatedEvidencePdf(
+        disputeId,
+        orderNum,
         location.search
       );
-      const resp = await fetch(targetUrl);
-      if (!resp.ok) {
-        throw new Error(`PDF generation failed (HTTP ${resp.status})`);
-      }
-      const blob = await resp.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      const cleanOrder = orderNum.replace(/[^a-zA-Z0-9_-]/g, "");
-      link.href = blobUrl;
-      link.download = `DisputeShield-Evidence-Order-${cleanOrder || disputeId.slice(-6)}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
     } catch (err) {
       setDownloadError(
         err instanceof Error ? err.message : "Could not download PDF."

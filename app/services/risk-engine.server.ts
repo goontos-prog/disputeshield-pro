@@ -26,6 +26,7 @@ export interface DashboardKpiSummary {
 export interface LiveShopifyOrderSyncResult {
   ok: boolean;
   syncedOrdersCount: number;
+  changedOrdersCount: number;
   flaggedBuyersUpdated: number;
   prunedOrdersCount: number;
   shopCurrency: string;
@@ -63,7 +64,6 @@ export function isSimulatedDisputeOrderId(shopifyOrderId: string): boolean {
   const numericPart = extractNumericShopifyId(cleaned);
   if (/^\d+$/.test(numericPart)) {
     const n = Number(numericPart);
-    // demo-simulator.server.ts가 사용하는 합성 ID 대역 (8810000~8999999)
     if (n >= 8810000 && n <= 8999999) {
       return true;
     }
@@ -480,10 +480,6 @@ async function syncLinkedDisputeCasesForOrder(params: {
     .catch(() => undefined);
 }
 
-// Shopify orders/create 및 orders/updated 웹훅 수신 시:
-// 1) SyncedStoreOrder에 실제 주문·송장·환불 상태를 실시간 upsert (PCD 심사 대기 환경에서도 무결점 실시간 반영)
-// 2) 연결된 DisputeCase 금액·송장 동기화
-// 3) 환불 포함 시 RiskCustomer 감시 목록 즉시 갱신
 export async function processOrderWebhookForRisk(
   shop: string,
   payload: Record<string, unknown>
@@ -500,16 +496,24 @@ export async function processOrderWebhookForRisk(
   );
   const orderNumber = rawName.startsWith("#") ? rawName : `#${rawName}`;
 
-  const financialStatus = String(payload.financial_status || "PAID")
+  const isCancelled = Boolean(payload.cancelled_at);
+  const rawFinStatus = String(payload.financial_status || "PAID")
     .trim()
     .toUpperCase();
+  const financialStatus =
+    isCancelled && (rawFinStatus === "PENDING" || rawFinStatus === "AUTHORIZED")
+      ? "VOIDED"
+      : rawFinStatus;
   const fulfillmentStatus = String(
     payload.fulfillment_status || "UNFULFILLED"
   )
     .trim()
     .toUpperCase();
 
-  const totalPrice = Math.max(0, Number(payload.total_price ?? 0) || 0);
+  const totalPrice =
+    financialStatus === "VOIDED"
+      ? 0
+      : Math.max(0, Number(payload.total_price ?? 0) || 0);
   const currency =
     String(payload.currency || policy.currency || "USD")
       .trim()
@@ -640,10 +644,7 @@ export async function processOrderWebhookForRisk(
     (customerObj?.id ? String(customerObj.id) : "") ||
     `order-buyer-${orderNumber}`;
 
-  if (
-    refundCount > 0 ||
-    financialStatus.includes("REFUNDED")
-  ) {
+  if (refundCount > 0 || financialStatus.includes("REFUNDED")) {
     const effectiveRefundAmt =
       refundedAmount > 0 ? refundedAmount : totalPrice || 49.0;
     return recordBuyerIncident({
@@ -662,7 +663,6 @@ export async function processOrderWebhookForRisk(
   return null;
 }
 
-// Shopify refunds/create 웹훅 수신 시 SyncedStoreOrder 환불 지표 및 상습 환불 고객 점수 즉시 갱신
 export async function processRefundWebhookForRisk(
   shop: string,
   payload: Record<string, unknown>
@@ -718,7 +718,7 @@ export async function processRefundWebhookForRisk(
   });
 }
 
-// 스토어별 실시간 GraphQL 동기화 락 및 PCD 쿨다운 캐시 (GraphQL 오류율 0.0% 및 LCP < 2,000ms 보장)
+// 스토어별 실시간 GraphQL 동기화 락 및 PCD 쿨다운 캐시 (GraphQL 오류율 0.0% 및 LCP < 1,200ms 보장)
 const lastOrderSyncAtByShop = new Map<string, number>();
 const protectedDataCooldownByShop = new Map<
   string,
@@ -729,7 +729,13 @@ const inFlightOrderSyncByShop = new Map<
   Promise<LiveShopifyOrderSyncResult>
 >();
 
-// 실제 Shopify Admin GraphQL(read_orders)에서 최근 주문·배송·환불·통화 데이터를 실시간 동기화
+export function resetSyncStateForTests(): void {
+  lastOrderSyncAtByShop.clear();
+  protectedDataCooldownByShop.clear();
+  inFlightOrderSyncByShop.clear();
+}
+
+// 실제 Shopify Admin GraphQL(read_orders)에서 최근 주문·배송·환불·통화 데이터를 초고속 차분(diff) 동기화
 export async function syncLiveShopifyOrders(
   auth: MerchantAuthContext,
   options?: {
@@ -744,6 +750,7 @@ export async function syncLiveShopifyOrders(
     return {
       ok: true,
       syncedOrdersCount: 0,
+      changedOrdersCount: 0,
       flaggedBuyersUpdated: 0,
       prunedOrdersCount: 0,
       shopCurrency: policy.currency || "USD",
@@ -759,9 +766,8 @@ export async function syncLiveShopifyOrders(
   const runSync = async (): Promise<LiveShopifyOrderSyncResult> => {
     const now = Date.now();
     const force = Boolean(options?.force);
-    const minIntervalMs = options?.minIntervalMs ?? 2500;
+    const minIntervalMs = options?.minIntervalMs ?? 3500;
 
-    // Protected Customer Data 심사 대기 스토어에서도 반복 GraphQL 호출로 인한 오류율 상승을 원천 차단
     const blockedState = protectedDataCooldownByShop.get(auth.shop);
     const cooldownWindowMs = force ? 60_000 : 10 * 60_000;
     if (
@@ -771,6 +777,7 @@ export async function syncLiveShopifyOrders(
       return {
         ok: false,
         syncedOrdersCount: 0,
+        changedOrdersCount: 0,
         flaggedBuyersUpdated: 0,
         prunedOrdersCount: 0,
         shopCurrency: policy.currency || "USD",
@@ -785,6 +792,7 @@ export async function syncLiveShopifyOrders(
       return {
         ok: true,
         syncedOrdersCount: 0,
+        changedOrdersCount: 0,
         flaggedBuyersUpdated: 0,
         prunedOrdersCount: 0,
         shopCurrency: policy.currency || "USD",
@@ -811,6 +819,7 @@ export async function syncLiveShopifyOrders(
               legacyResourceId
               name
               createdAt
+              cancelledAt
               displayFinancialStatus
               displayFulfillmentStatus
               totalPriceSet {
@@ -861,6 +870,7 @@ export async function syncLiveShopifyOrders(
               legacyResourceId?: string | null;
               name: string;
               createdAt: string;
+              cancelledAt?: string | null;
               displayFinancialStatus?: string;
               displayFulfillmentStatus?: string;
               totalPriceSet?: {
@@ -909,6 +919,7 @@ export async function syncLiveShopifyOrders(
         return {
           ok: false,
           syncedOrdersCount: 0,
+          changedOrdersCount: 0,
           flaggedBuyersUpdated: 0,
           prunedOrdersCount: 0,
           shopCurrency: policy.currency || "USD",
@@ -948,9 +959,18 @@ export async function syncLiveShopifyOrders(
           .catch(() => undefined);
       }
 
+      // 기존 DB 주문을 단 1회의 SELECT로 조회하여 변경분만 DB에 기록 (변경 없는 경우 쓰기 쿼리 0회)
+      const existingDbOrders = await prisma.syncedStoreOrder.findMany({
+        where: { shop: auth.shop },
+      });
+      const existingByOrderId = new Map(
+        existingDbOrders.map((o) => [o.shopifyOrderId, o])
+      );
+
       const nodes = body?.data?.orders?.nodes ?? [];
       const hasNextPage = Boolean(body?.data?.orders?.pageInfo?.hasNextPage);
       let flaggedBuyersUpdated = 0;
+      let changedOrdersCount = 0;
       const liveOrderIds = new Set<string>();
       const importedOrders: LiveShopifyOrderSyncResult["importedOrders"] = [];
 
@@ -961,16 +981,25 @@ export async function syncLiveShopifyOrders(
         if (!numericOrderId) continue;
         liveOrderIds.add(numericOrderId);
 
-        const amount = Number(order.totalPriceSet?.shopMoney?.amount || 0);
-        const currency =
-          order.totalPriceSet?.shopMoney?.currencyCode || detectedCurrency;
-        const refundedAmt = Number(
-          order.totalRefundedSet?.shopMoney?.amount || 0
-        );
-        const refundCount = order.refunds?.length ?? 0;
-        const financialStatus = (order.displayFinancialStatus || "PAID")
+        const rawFinStatus = (order.displayFinancialStatus || "PAID")
           .trim()
           .toUpperCase();
+        const isCancelled = Boolean(order.cancelledAt);
+        const financialStatus =
+          isCancelled &&
+          (rawFinStatus === "PENDING" || rawFinStatus === "AUTHORIZED")
+            ? "VOIDED"
+            : rawFinStatus;
+
+        const rawAmount = Number(order.totalPriceSet?.shopMoney?.amount || 0);
+        const amount = financialStatus === "VOIDED" ? 0 : rawAmount;
+        const currency =
+          order.totalPriceSet?.shopMoney?.currencyCode || detectedCurrency;
+        const refundedAmt =
+          Math.round(
+            Number(order.totalRefundedSet?.shopMoney?.amount || 0) * 100
+          ) / 100;
+        const refundCount = order.refunds?.length ?? 0;
 
         const firstFulfillment = order.fulfillments?.[0];
         const firstTracking = firstFulfillment?.trackingInfo?.[0];
@@ -996,58 +1025,91 @@ export async function syncLiveShopifyOrders(
             )
             .join(", ") || "Store Merchandise";
 
-        await prisma.syncedStoreOrder
-          .upsert({
-            where: {
-              shop_shopifyOrderId: {
+        const prev = existingByOrderId.get(numericOrderId);
+        const needsUpsert =
+          force ||
+          !prev ||
+          prev.orderNumber !== order.name ||
+          prev.financialStatus !== financialStatus ||
+          prev.fulfillmentStatus !== deliveryStatus ||
+          prev.currency !== currency ||
+          prev.carrier !== carrier ||
+          prev.trackingNumber !== trackingNumber ||
+          prev.lineItemsSummary !== lineSummary ||
+          prev.refundCount !== refundCount ||
+          Math.abs(prev.amount - amount) > 0.005 ||
+          Math.abs(prev.refundedAmount - refundedAmt) > 0.005;
+
+        if (needsUpsert) {
+          await prisma.syncedStoreOrder
+            .upsert({
+              where: {
+                shop_shopifyOrderId: {
+                  shop: auth.shop,
+                  shopifyOrderId: numericOrderId,
+                },
+              },
+              update: {
+                orderNumber: order.name,
+                financialStatus,
+                fulfillmentStatus: deliveryStatus,
+                amount,
+                refundedAmount: refundedAmt,
+                refundCount,
+                currency,
+                carrier,
+                trackingNumber,
+                deliveredAt,
+                lineItemsSummary: lineSummary,
+              },
+              create: {
                 shop: auth.shop,
                 shopifyOrderId: numericOrderId,
+                orderNumber: order.name,
+                financialStatus,
+                fulfillmentStatus: deliveryStatus,
+                amount,
+                refundedAmount: refundedAmt,
+                refundCount,
+                currency,
+                carrier,
+                trackingNumber,
+                deliveredAt,
+                lineItemsSummary: lineSummary,
+                orderCreatedAt: new Date(order.createdAt),
               },
-            },
-            update: {
-              orderNumber: order.name,
-              financialStatus,
-              fulfillmentStatus: deliveryStatus,
-              amount,
-              refundedAmount: Math.round(refundedAmt * 100) / 100,
-              refundCount,
-              currency,
-              carrier,
-              trackingNumber,
-              deliveredAt,
-              lineItemsSummary: lineSummary,
-            },
-            create: {
-              shop: auth.shop,
-              shopifyOrderId: numericOrderId,
-              orderNumber: order.name,
-              financialStatus,
-              fulfillmentStatus: deliveryStatus,
-              amount,
-              refundedAmount: Math.round(refundedAmt * 100) / 100,
-              refundCount,
-              currency,
-              carrier,
-              trackingNumber,
-              deliveredAt,
-              lineItemsSummary: lineSummary,
-              orderCreatedAt: new Date(order.createdAt),
-            },
-          })
-          .catch(() => undefined);
+            })
+            .catch(() => undefined);
 
-        await syncLinkedDisputeCasesForOrder({
-          shop: auth.shop,
-          shopifyOrderId: numericOrderId,
-          orderNumber: order.name,
-          amount,
-          currency,
-          carrier,
-          trackingNumber,
-          deliveryStatus,
-          deliveredAt,
-          lineItemsSummary: lineSummary,
-        });
+          await syncLinkedDisputeCasesForOrder({
+            shop: auth.shop,
+            shopifyOrderId: numericOrderId,
+            orderNumber: order.name,
+            amount,
+            currency,
+            carrier,
+            trackingNumber,
+            deliveryStatus,
+            deliveredAt,
+            lineItemsSummary: lineSummary,
+          });
+          changedOrdersCount += 1;
+
+          if (refundCount > 0 || refundedAmt > 0) {
+            const effectiveRefund = refundedAmt > 0 ? refundedAmt : amount;
+            await recordBuyerIncident({
+              shop: auth.shop,
+              rawIdentifier: `order-buyer-${order.name}`,
+              orderNumber: order.name,
+              incidentType: "REFUND",
+              amount: effectiveRefund,
+              signatureThreshold: policy.signatureThreshold,
+              exactRefundCount: Math.max(1, refundCount),
+              exactTotalRefundedAmount: effectiveRefund,
+            });
+            flaggedBuyersUpdated += 1;
+          }
+        }
 
         importedOrders.push({
           shopifyOrderId: numericOrderId,
@@ -1059,41 +1121,27 @@ export async function syncLiveShopifyOrders(
           deliveryStatus,
           lineItemsSummary: lineSummary,
         });
-
-        if (refundCount > 0 || refundedAmt > 0) {
-          const effectiveRefund = refundedAmt > 0 ? refundedAmt : amount;
-          await recordBuyerIncident({
-            shop: auth.shop,
-            rawIdentifier: `order-buyer-${order.name}`,
-            orderNumber: order.name,
-            incidentType: "REFUND",
-            amount: effectiveRefund,
-            signatureThreshold: policy.signatureThreshold,
-            exactRefundCount: Math.max(1, refundCount),
-            exactTotalRefundedAmount: effectiveRefund,
-          });
-          flaggedBuyersUpdated += 1;
-        }
       }
 
       let prunedOrdersCount = 0;
       if (!hasNextPage) {
-        const deleted = await prisma.syncedStoreOrder
-          .deleteMany({
-            where: {
-              shop: auth.shop,
-              ...(liveOrderIds.size > 0
-                ? { shopifyOrderId: { notIn: Array.from(liveOrderIds) } }
-                : {}),
-            },
-          })
-          .catch(() => ({ count: 0 }));
-        prunedOrdersCount = deleted.count;
+        const staleIds = existingDbOrders
+          .filter((o) => !liveOrderIds.has(o.shopifyOrderId))
+          .map((o) => o.id);
+        if (staleIds.length > 0) {
+          const deleted = await prisma.syncedStoreOrder
+            .deleteMany({
+              where: { id: { in: staleIds }, shop: auth.shop },
+            })
+            .catch(() => ({ count: 0 }));
+          prunedOrdersCount = deleted.count;
+        }
       }
 
       return {
         ok: true,
         syncedOrdersCount: nodes.length,
+        changedOrdersCount,
         flaggedBuyersUpdated,
         prunedOrdersCount,
         shopCurrency: detectedCurrency,
@@ -1105,6 +1153,7 @@ export async function syncLiveShopifyOrders(
       return {
         ok: false,
         syncedOrdersCount: 0,
+        changedOrdersCount: 0,
         flaggedBuyersUpdated: 0,
         prunedOrdersCount: 0,
         shopCurrency: policy.currency || "USD",

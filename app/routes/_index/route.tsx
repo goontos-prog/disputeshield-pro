@@ -1,5 +1,6 @@
 import type { HeadersFunction, LoaderFunctionArgs } from "@remix-run/node";
 import { redirect } from "@remix-run/node";
+import { ensureEmbeddedHostParam } from "~/services/auth.server";
 import { cleanEnv } from "~/shopify.server";
 import {
   buildShopifyCspHeader,
@@ -8,15 +9,16 @@ import {
 
 /**
  * 루트(/) 진입 라우트
- * Shopify Admin이 전달하는 모든 쿼리 파라미터(shop, host, embedded, id_token, hmac 등)를
- * 100% 보존하여 /app 임베디드 대시보드로 리다이렉트합니다.
+ * Shopify Admin이 전달하는 모든 쿼리 파라미터 및 쿠키/Referer 컨텍스트를
+ * 100% 보존하여 /app 임베디드 대시보드로 즉시 리다이렉트합니다.
  */
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const url = new URL(request.url);
+  const normalizedReq = ensureEmbeddedHostParam(request);
+  const url = new URL(normalizedReq.url);
   const rawSearch = url.searchParams.toString();
 
   const responseHeaders = new Headers({
-    "Content-Security-Policy": buildShopifyCspHeader(request.url),
+    "Content-Security-Policy": buildShopifyCspHeader(normalizedReq.url),
   });
 
   const hasShopifyContext =

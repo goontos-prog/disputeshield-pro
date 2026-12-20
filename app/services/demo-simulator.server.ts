@@ -1,6 +1,10 @@
 import prisma from "~/db.server";
 import { ensureShopPolicy } from "./policy.server";
-import { recordBuyerIncident } from "./risk-engine.server";
+import {
+  hashCustomerKey,
+  isSimulatedDisputeOrderId,
+  recordBuyerIncident,
+} from "./risk-engine.server";
 
 interface SimulatedScenario {
   orderNumber: string;
@@ -18,6 +22,16 @@ interface SimulatedScenario {
   buyerEmail: string;
   customerNotes: string;
 }
+
+export const SIMULATED_SAMPLE_EMAILS = [
+  "marcus.vance88@gmail.com",
+  "elena.rostova@outlook.com",
+  "derek.holloway@yahoo.com",
+  "claire.bennett@icloud.com",
+  "jordan.mercer@gmail.com",
+  "vanessa.kline@hotmail.com",
+  "tyler.brooks@icloud.com",
+];
 
 const SIMULATION_SCENARIOS: SimulatedScenario[] = [
   {
@@ -112,8 +126,8 @@ export async function simulateNewChargebackCase(shop: string) {
   const createdCase = await prisma.disputeCase.create({
     data: {
       shop,
-      shopifyOrderId: `gid://shopify/Order/${8900000 + existingCount + 1}`,
-      shopifyDisputeId: `gid://shopify/ShopifyPaymentsDispute/${550000 + existingCount + 1}`,
+      shopifyOrderId: `sim-${now}-${existingCount + 1}`,
+      shopifyDisputeId: `sim-dispute-${now}-${existingCount + 1}`,
       orderNumber: dynamicOrderNum,
       reason: template.reason,
       status: "NEEDS_RESPONSE",
@@ -136,7 +150,6 @@ export async function simulateNewChargebackCase(shop: string) {
     },
   });
 
-  // 상습 환불/차지백 고객 감시 목록에도 즉시 위험 점수를 반영
   await recordBuyerIncident({
     shop,
     rawIdentifier: template.buyerEmail,
@@ -167,8 +180,8 @@ export async function seedSampleDefenseWorkspace(shop: string) {
       await prisma.disputeCase.create({
         data: {
           shop,
-          shopifyOrderId: `gid://shopify/Order/${8810000 + i}`,
-          shopifyDisputeId: `gid://shopify/ShopifyPaymentsDispute/${440000 + i}`,
+          shopifyOrderId: `seed-${8810000 + i}`,
+          shopifyDisputeId: `seed-dispute-${440000 + i}`,
           orderNumber: s.orderNumber,
           reason: s.reason,
           status: isWonSample
@@ -197,7 +210,6 @@ export async function seedSampleDefenseWorkspace(shop: string) {
     }
   }
 
-  // 상습 환불/차지백 위험 고객 3명 샘플 시드
   await recordBuyerIncident({
     shop,
     rawIdentifier: "marcus.vance88@gmail.com",
@@ -234,4 +246,44 @@ export async function seedSampleDefenseWorkspace(shop: string) {
     totalOrdersHint: 3,
     signatureThreshold: policy.signatureThreshold,
   });
+}
+
+/**
+ * 실제 Shopify 주문 케이스 및 수동 등록 케이스는 100% 보존하면서,
+ * 시뮬레이션/샘플 케이스와 샘플 감시 목록 해시만 깔끔하게 제거합니다.
+ */
+export async function clearSimulatedWorkspaceData(shop: string): Promise<{
+  clearedDisputes: number;
+  clearedWatchlist: number;
+}> {
+  const allCases = await prisma.disputeCase.findMany({
+    where: { shop },
+    select: { id: true, shopifyOrderId: true },
+  });
+  const simCaseIds = allCases
+    .filter((c) => isSimulatedDisputeOrderId(c.shopifyOrderId))
+    .map((c) => c.id);
+
+  let clearedDisputes = 0;
+  if (simCaseIds.length > 0) {
+    const delCases = await prisma.disputeCase.deleteMany({
+      where: { id: { in: simCaseIds }, shop },
+    });
+    clearedDisputes = delCases.count;
+  }
+
+  const simCustomerKeys = SIMULATED_SAMPLE_EMAILS.map((email) =>
+    hashCustomerKey(shop, email)
+  );
+  const delRisk = await prisma.riskCustomer.deleteMany({
+    where: {
+      shop,
+      customerKey: { in: simCustomerKeys },
+    },
+  });
+
+  return {
+    clearedDisputes,
+    clearedWatchlist: delRisk.count,
+  };
 }

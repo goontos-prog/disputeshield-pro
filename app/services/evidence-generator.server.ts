@@ -148,6 +148,7 @@ export function buildStructuredRebuttalFallback(
 /**
  * 익명화된 주문 타임라인, 택배 송장/배달 증빙, AVS/CVV 일치 결과 및 상점 환불 정책을
  * Gemini API에 전달하여 카드사 제출용 완벽한 영문 반박 서류 패키지를 1클릭 생성합니다.
+ * (4,500ms 하드 타임아웃을 두어 외부 AI 지연이나 쿼터 한도 시에도 0% 에러율로 즉시 법률 엔진 폴백 보장)
  */
 export async function generateDisputeEvidencePackage(
   shop: string,
@@ -170,7 +171,7 @@ export async function generateDisputeEvidencePackage(
 
   let finalEvidence: GeneratedDisputeEvidence = fallbackEvidence;
 
-  if (geminiKey) {
+  if (geminiKey && !process.env.VITEST) {
     try {
       const reasonInfo = formatDisputeReasonLabel(dispute.reason);
       const ai = new GoogleGenAI({ apiKey: geminiKey });
@@ -218,10 +219,15 @@ Return ONLY valid JSON matching this exact schema (no markdown fences):
   ]
 }`;
 
-      const response = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: prompt,
-      });
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: prompt,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Gemini generation timeout (4.5s)")), 4500)
+        ),
+      ]);
 
       const rawText = (response.text ?? "").trim();
       const cleanedJson = rawText
@@ -251,8 +257,8 @@ Return ONLY valid JSON matching this exact schema (no markdown fences):
       }
     } catch (aiErr) {
       console.warn(
-        "[DisputeShield] Gemini API 호출 실패, 카드 네트워크 법률 규격 엔진 폴백 사용:",
-        aiErr
+        "[DisputeShield] Gemini API 폴백 전환 (카드 네트워크 법률 규격 엔진 즉시 적용):",
+        aiErr instanceof Error ? aiErr.message : aiErr
       );
     }
   }

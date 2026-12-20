@@ -37,8 +37,12 @@ import {
 } from "~/services/auth.server";
 import { generateDisputeEvidencePackage } from "~/services/evidence-generator.server";
 import { ensureShopPolicy } from "~/services/policy.server";
+import { formatStoreCurrency } from "~/utils/currency";
 import { formatDisputeReasonLabel } from "~/utils/dispute-reasons";
-import { preserveEmbeddedSearch } from "./app";
+import {
+  downloadAuthenticatedEvidencePdf,
+  preserveEmbeddedSearch,
+} from "./app";
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("DisputeDetailLoader", async () => {
@@ -87,7 +91,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
         reason: dispute.reason,
         status: dispute.status,
         amount: dispute.amount,
-        currency: dispute.currency,
+        currency: dispute.currency || policy.currency || "USD",
         dueDate: dispute.dueDate.toISOString(),
         carrier: dispute.carrier,
         trackingNumber: dispute.trackingNumber,
@@ -222,6 +226,7 @@ export default function DisputeEvidenceWorkspacePage() {
   );
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   const isBusy = navigation.state !== "idle";
   const reasonMeta = formatDisputeReasonLabel(dispute.reason);
@@ -229,24 +234,16 @@ export default function DisputeEvidenceWorkspacePage() {
   async function handleDownloadOfficialPdf() {
     try {
       setDownloadingPdf(true);
-      const pdfUrl = preserveEmbeddedSearch(
-        `/api/disputes/${dispute.id}/pdf`,
+      setPdfError(null);
+      await downloadAuthenticatedEvidencePdf(
+        dispute.id,
+        dispute.orderNumber,
         location.search
       );
-      const resp = await fetch(pdfUrl);
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-      const blob = await resp.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      const safeOrder = dispute.orderNumber.replace(/[^a-zA-Z0-9_-]/g, "");
-      link.href = blobUrl;
-      link.download = `DisputeShield-Evidence-Order-${safeOrder || dispute.id.slice(-6)}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+    } catch (err) {
+      setPdfError(
+        err instanceof Error ? err.message : "Could not download PDF."
+      );
     } finally {
       setDownloadingPdf(false);
     }
@@ -268,7 +265,7 @@ export default function DisputeEvidenceWorkspacePage() {
           navigate(preserveEmbeddedSearch("/app", location.search)),
       }}
       title={`Evidence Packet — Order ${dispute.orderNumber}`}
-      subtitle={`${dispute.currency} $${dispute.amount.toFixed(2)} • ${reasonMeta.label} (${reasonMeta.networkCode})`}
+      subtitle={`${formatStoreCurrency(dispute.amount, dispute.currency)} • ${reasonMeta.label} (${reasonMeta.networkCode})`}
       primaryAction={{
         content: "Download Official PDF (.pdf)",
         loading: downloadingPdf,
@@ -311,6 +308,12 @@ export default function DisputeEvidenceWorkspacePage() {
                 tone={actionData.ok ? "success" : "warning"}
               >
                 <p>{actionData.message}</p>
+              </Banner>
+            )}
+
+            {pdfError && (
+              <Banner title="PDF Download Notice" tone="critical">
+                <p>{pdfError}</p>
               </Banner>
             )}
 
@@ -397,8 +400,8 @@ export default function DisputeEvidenceWorkspacePage() {
                           {dispute.orderNumber}
                         </Text>
                         <Text as="span" variant="bodySm">
-                          <strong>Disputed Amount:</strong> {dispute.currency} $
-                          {dispute.amount.toFixed(2)}
+                          <strong>Disputed Amount:</strong>{" "}
+                          {formatStoreCurrency(dispute.amount, dispute.currency)}
                         </Text>
                         <Text as="span" variant="bodySm">
                           <strong>Carrier &amp; Tracking:</strong>{" "}
