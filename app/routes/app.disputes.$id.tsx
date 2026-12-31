@@ -59,7 +59,6 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
       throw new Response("Dispute case not found", { status: 404 });
     }
 
-    // 아직 반박 서류가 생성되지 않은 경우 페이지 진입과 동시에 1클릭 자동 생성
     if (!dispute.rebuttalLetterText) {
       const generated = await generateDisputeEvidencePackage(
         auth.shop,
@@ -95,6 +94,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
         dueDate: dispute.dueDate.toISOString(),
         carrier: dispute.carrier,
         trackingNumber: dispute.trackingNumber,
+        trackingUrl: dispute.trackingUrl || "",
         deliveryStatus: dispute.deliveryStatus,
         deliveredAt: dispute.deliveredAt?.toISOString() ?? null,
         deliveryProofNote: dispute.deliveryProofNote,
@@ -127,13 +127,15 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       throw new Response("Dispute case not found", { status: 404 });
     }
 
-    // 1) 택배 송장/AVS/CVV/고객 상담 증빙 수정 후 Gemini AI 반박 서한 즉시 재생성
+    // 1) 사유 코드/택배 송장/송장 URL/AVS/CVV/상담 로그 수정 후 반박 서한 & 4-Exhibit PDF 즉시 재생성
     if (intent === "save_and_regenerate") {
       await prisma.disputeCase.update({
         where: { id: existing.id },
         data: {
+          reason: String(formData.get("reason") || existing.reason),
           carrier: String(formData.get("carrier") || existing.carrier),
           trackingNumber: String(formData.get("trackingNumber") || ""),
+          trackingUrl: String(formData.get("trackingUrl") || ""),
           deliveryStatus: String(
             formData.get("deliveryStatus") || "DELIVERED"
           ),
@@ -156,7 +158,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       return json({
         ok: true,
         message:
-          "Updated fulfillment & verification facts and regenerated the formal English Rebuttal Letter & Evidence PDF.",
+          "Updated dispute classification & fulfillment proof and regenerated the 4-Exhibit English Rebuttal Dossier & PDF.",
       });
     }
 
@@ -204,8 +206,10 @@ export default function DisputeEvidenceWorkspacePage() {
   const navigate = useNavigate();
   const location = useLocation();
 
+  const [reason, setReason] = useState(dispute.reason);
   const [carrier, setCarrier] = useState(dispute.carrier);
   const [trackingNumber, setTrackingNumber] = useState(dispute.trackingNumber);
+  const [trackingUrl, setTrackingUrl] = useState(dispute.trackingUrl);
   const [deliveryStatus, setDeliveryStatus] = useState(dispute.deliveryStatus);
   const [deliveryProofNote, setDeliveryProofNote] = useState(
     dispute.deliveryProofNote
@@ -291,13 +295,14 @@ export default function DisputeEvidenceWorkspacePage() {
           <BlockStack gap="400">
             {justGenerated && (
               <Banner
-                title="Bank-Ready English Rebuttal & Evidence PDF Generated"
+                title="4-Exhibit Bank-Ready English Rebuttal & Evidence PDF Generated"
                 tone="success"
               >
                 <p>
                   Click <strong>Download Official PDF (.pdf)</strong> above to
-                  save the formatted representment dossier and upload it
-                  directly to Shopify Payments, Stripe, or your acquiring bank.
+                  save the formatted representment dossier (Exhibits A–D) and
+                  upload it directly to Shopify Payments, Stripe, PayPal, or
+                  your acquiring bank.
                 </p>
               </Banner>
             )}
@@ -337,8 +342,8 @@ export default function DisputeEvidenceWorkspacePage() {
                   </Badge>
                   <Badge>
                     {dispute.aiSource === "gemini-ai"
-                      ? "Drafted by Gemini AI"
-                      : "Card Network Legal Engine"}
+                      ? "Gemini AI + Visa CE 3.0 Engine"
+                      : "Visa CE 3.0 & Mastercard Legal Engine"}
                   </Badge>
                 </InlineStack>
 
@@ -386,7 +391,7 @@ export default function DisputeEvidenceWorkspacePage() {
                     <BlockStack gap="200">
                       <InlineStack align="space-between" blockAlign="center">
                         <Text as="h2" variant="headingMd" fontWeight="bold">
-                          OFFICIAL CHARGEBACK REPRESENTMENT DOSSIER
+                          OFFICIAL CHARGEBACK REPRESENTMENT DOSSIER (EXHIBITS A–D)
                         </Text>
                         <Badge tone="success">Bank-Upload Ready</Badge>
                       </InlineStack>
@@ -444,7 +449,9 @@ export default function DisputeEvidenceWorkspacePage() {
                           setIsEditingLetter((v) => !v);
                         }}
                       >
-                        {isEditingLetter ? "Cancel Manual Edit" : "Edit Letter Text"}
+                        {isEditingLetter
+                          ? "Cancel Manual Edit"
+                          : "Edit Letter Text"}
                       </Button>
                     </div>
                   </InlineStack>
@@ -537,7 +544,7 @@ export default function DisputeEvidenceWorkspacePage() {
             </div>
           </Layout.Section>
 
-          {/* 보조 편집 사이드바: 송장/배달/AVS/CVV 증빙 팩트 수정 및 AI 재작성 */}
+          {/* 보조 편집 사이드바: 사유 코드/송장/송장 URL/AVS/CVV 증빙 팩트 수정 및 즉시 재생성 */}
           <Layout.Section variant="oneThird">
             <div className="ds-no-print">
               <Card>
@@ -549,14 +556,47 @@ export default function DisputeEvidenceWorkspacePage() {
                   />
                   <BlockStack gap="300">
                     <Text as="h2" variant="headingMd">
-                      Customize Case Proof &amp; Regenerate AI Rebuttal
+                      Customize Case Proof &amp; Regenerate Dossier
                     </Text>
                     <Text as="p" variant="bodySm" tone="subdued">
-                      Enrich tracking, signature, or customer communication
-                      logs below and regenerate the rebuttal letter &amp; PDF.
+                      Adjust the dispute reason code, carrier tracking link,
+                      AVS/CVV codes, or support communication log and regenerate
+                      Exhibits A–D.
                     </Text>
 
                     <FormLayout>
+                      <Select
+                        label="Chargeback Reason Code"
+                        name="reason"
+                        options={[
+                          {
+                            label: "Fraudulent (Visa 10.4 / MC 4837)",
+                            value: "FRAUDULENT",
+                          },
+                          {
+                            label: "Product Not Received (Visa 13.1 / MC 4855)",
+                            value: "PRODUCT_NOT_RECEIVED",
+                          },
+                          {
+                            label: "Product Unacceptable (Visa 13.3 / MC 4853)",
+                            value: "PRODUCT_UNACCEPTABLE",
+                          },
+                          {
+                            label: "Subscription Canceled (Visa 13.2 / MC 4841)",
+                            value: "SUBSCRIPTION_CANCELED",
+                          },
+                          {
+                            label: "Credit Not Processed (Visa 13.6 / MC 4860)",
+                            value: "CREDIT_NOT_PROCESSED",
+                          },
+                          {
+                            label: "Duplicate Processing (Visa 12.6 / MC 4834)",
+                            value: "DUPLICATE",
+                          },
+                        ]}
+                        value={reason}
+                        onChange={setReason}
+                      />
                       <Select
                         label="Shipping Carrier"
                         name="carrier"
@@ -577,6 +617,14 @@ export default function DisputeEvidenceWorkspacePage() {
                         value={trackingNumber}
                         onChange={setTrackingNumber}
                         autoComplete="off"
+                      />
+                      <TextField
+                        label="Official Carrier Tracking URL"
+                        name="trackingUrl"
+                        value={trackingUrl}
+                        onChange={setTrackingUrl}
+                        autoComplete="off"
+                        placeholder="https://..."
                       />
                       <Select
                         label="Carrier Delivery Status"

@@ -24,17 +24,21 @@ export const loader = async (_args: LoaderFunctionArgs) => {
   return json({ polarisTranslations: enTranslations });
 };
 
-// App Store 심사관이 2분 내에 실시간 주문 연동 및 핵심 기능을 즉시 테스트할 수 있는 안내 페이지
+// App Store 심사관이 2분 내에 실시간 주문 포렌식 연동, VAMP 레이더 및 4-Exhibit PDF 생성을 테스트할 수 있는 안내 페이지
 export default function ScreencastWalkthroughPage() {
   const { polarisTranslations } = useLoaderData<typeof loader>();
 
   return (
     <PolarisAppProvider i18n={polarisTranslations}>
-      <Box background="bg-surface-secondary" minHeight="100vh" paddingBlock="600">
+      <Box
+        background="bg-surface-secondary"
+        minHeight="100vh"
+        paddingBlock="600"
+      >
         <Page
           narrowWidth
           title="DisputeShield — Reviewer Testing Walkthrough"
-          subtitle="End-to-end verification guide for real-time store order sync, AI rebuttal PDF download, and repeat refunder alerts"
+          subtitle="End-to-end verification guide for real-time store order forensics, historical Order # lookup, Visa VAMP radar, and 4-Exhibit PDF download"
         >
           <Layout>
             <Layout.Section>
@@ -56,26 +60,36 @@ export default function ScreencastWalkthroughPage() {
                       Store trial fallback.
                     </List.Item>
                     <List.Item>
-                      <strong>Real-Time Store Order Sync (or 1-Click Simulation):</strong>{" "}
-                      DisputeShield automatically syncs real orders, tracking
-                      numbers, and refunds via Webhooks + Admin GraphQL into{" "}
-                      <strong>Live Synced Store Orders</strong> on the{" "}
-                      <strong>Chargeback Defense</strong> dashboard—click{" "}
-                      <strong>Defend &amp; Generate PDF</strong> on any real
-                      order, or click <strong>Simulate New Chargeback</strong>{" "}
-                      on an empty store.
+                      <strong>
+                        Real-Time Order Forensics &amp; Historical Order #
+                        Lookup:
+                      </strong>{" "}
+                      DisputeShield automatically syncs real orders, AVS/CVV
+                      codes, carrier tracking numbers/URLs, and refunds via
+                      Webhooks + Admin GraphQL into{" "}
+                      <strong>Live Synced Store Orders</strong>—or search any
+                      historical order by <strong>Order #</strong>, select any
+                      of the 6 Visa/Mastercard dispute reason codes, and click{" "}
+                      <strong>Defend &amp; Generate PDF</strong> (or click{" "}
+                      <strong>Simulate New Chargeback</strong> on an empty
+                      store).
                     </List.Item>
                     <List.Item>
-                      <strong>Generate &amp; Download Evidence PDF:</strong>{" "}
-                      Inspect the formal English rebuttal letter citing card
-                      network rules (Visa CE 3.0 / Mastercard), AVS/CVV match,
-                      and carrier tracking telemetry, then click{" "}
-                      <strong>Download Official PDF (.pdf)</strong>.
+                      <strong>
+                        4-Exhibit Representment PDF &amp; Visa VAMP Radar:
+                      </strong>{" "}
+                      Inspect the Visa VAMP 0.65% threshold monitor, open any
+                      case&rsquo;s Evidence Packet (Exhibits A–D citing Visa CE
+                      3.0 &amp; Mastercard rules), and click{" "}
+                      <strong>Download Official PDF (.pdf)</strong> or{" "}
+                      <strong>Export Disputes CSV</strong>.
                     </List.Item>
                     <List.Item>
-                      <strong>Repeat Refunder Watchlist, Settings &amp; Billing:</strong>{" "}
+                      <strong>
+                        Repeat Refunder Watchlist, Settings &amp; Billing:
+                      </strong>{" "}
                       Open <strong>Repeat Refunder Watchlist</strong> to verify
-                      SHA-256 hashed risk scoring on refunded orders, and visit{" "}
+                      SHA-256 hashed risk scoring and 3PL CSV export, and visit{" "}
                       <strong>Policy &amp; Proof Settings</strong> and{" "}
                       <strong>Plan &amp; Billing</strong> to verify store policy
                       customization and Managed App Pricing integration.

@@ -46,9 +46,11 @@ import { generateDisputeEvidencePackage } from "~/services/evidence-generator.se
 import { ensureShopPolicy } from "~/services/policy.server";
 import {
   calculateDashboardKpis,
+  calculateVampAndPreventionRadar,
   createOrGetDisputeFromSyncedOrder,
   extractNumericShopifyId,
   isSimulatedDisputeOrderId,
+  lookupAndSyncShopifyOrderByNumber,
   recordBuyerIncident,
   syncLiveShopifyOrders,
 } from "~/services/risk-engine.server";
@@ -59,11 +61,38 @@ import {
   preserveEmbeddedSearch,
 } from "./app";
 
+const DISPUTE_REASON_OPTIONS = [
+  {
+    label: "Fraudulent (Visa 10.4 / MC 4837)",
+    value: "FRAUDULENT",
+  },
+  {
+    label: "Product Not Received (Visa 13.1 / MC 4855)",
+    value: "PRODUCT_NOT_RECEIVED",
+  },
+  {
+    label: "Product Unacceptable (Visa 13.3 / MC 4853)",
+    value: "PRODUCT_UNACCEPTABLE",
+  },
+  {
+    label: "Subscription Canceled (Visa 13.2 / MC 4841)",
+    value: "SUBSCRIPTION_CANCELED",
+  },
+  {
+    label: "Credit Not Processed (Visa 13.6 / MC 4860)",
+    value: "CREDIT_NOT_PROCESSED",
+  },
+  {
+    label: "Duplicate Processing (Visa 12.6 / MC 4834)",
+    value: "DUPLICATE",
+  },
+];
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("DashboardLoader", async () => {
     const auth = await requireActiveSubscription(request);
 
-    // 대시보드 진입/갱신 시 실제 Shopify 스토어의 주문·송장·환불·통화를 실시간 초고속 diff 동기화 (심사 요건 2.1.4 완벽 충족)
+    // 대시보드 진입/갱신 시 실제 Shopify 스토어의 주문·송장·AVS/CVV·환불·통화를 실시간 초고속 diff 동기화
     const syncResult = await syncLiveShopifyOrders(auth, {
       first: 25,
       minIntervalMs: 3500,
@@ -72,7 +101,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const url = new URL(request.url);
     const billingApproved = url.searchParams.get("billing") === "approved";
 
-    const [disputes, highRiskCustomersCount, syncedOrders] = await Promise.all([
+    const [
+      disputes,
+      highRiskCustomersCount,
+      syncedOrders,
+      totalSyncedOrdersCount,
+    ] = await Promise.all([
       prisma.disputeCase.findMany({
         where: { shop: auth.shop },
         orderBy: [{ createdAt: "desc" }],
@@ -86,11 +120,24 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       prisma.syncedStoreOrder.findMany({
         where: { shop: auth.shop },
         orderBy: [{ orderCreatedAt: "desc" }],
-        take: 15,
+        take: 20,
+      }),
+      prisma.syncedStoreOrder.count({
+        where: { shop: auth.shop },
       }),
     ]);
 
     const kpis = calculateDashboardKpis(disputes, highRiskCustomersCount);
+    const vampRadar = calculateVampAndPreventionRadar({
+      disputes,
+      syncedOrders,
+      totalSyncedOrdersCount,
+      storeDisplayName:
+        policy.storeDisplayName || auth.shop.replace(/\.myshopify\.com$/i, ""),
+      supportEmail: policy.supportEmail || `support@${auth.shop}`,
+      monthlyPlanUsd: 29,
+    });
+
     const disputeByOrderNumericId = new Map<string, string>();
     for (const d of disputes) {
       const numId = extractNumericShopifyId(d.shopifyOrderId);
@@ -111,6 +158,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       billingApproved,
       simulatedDisputesCount,
       kpis,
+      vampRadar,
       syncedOrders: syncedOrders.map((o) => ({
         id: o.id,
         shopifyOrderId: o.shopifyOrderId,
@@ -123,6 +171,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         currency: o.currency || currency,
         carrier: o.carrier,
         trackingNumber: o.trackingNumber,
+        trackingUrl: o.trackingUrl,
+        avsResultCode: o.avsResultCode,
+        cvvResultCode: o.cvvResultCode,
+        cardCompany: o.cardCompany,
         lineItemsSummary: o.lineItemsSummary,
         orderCreatedAt: o.orderCreatedAt.toISOString(),
         linkedDisputeId: disputeByOrderNumericId.get(o.shopifyOrderId) ?? null,
@@ -210,7 +262,29 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
     }
 
-    // 3-b) 실시간 동기화된 실제 Shopify 주문에서 1클릭으로 차지백 방어 케이스 + 영문 반박 PDF 즉시 생성
+    // 3-a) 30~120일 전 과거 Shopify 주문도 주문번호(#1042 등)로 즉시 검색·동기화 (실전 셀러 핵심 기능)
+    if (intent === "lookup_shopify_order") {
+      const orderQuery = String(formData.get("orderQuery") || "").trim();
+      if (!orderQuery) {
+        return json<DashboardActionResult>({
+          ok: false,
+          notice: "Enter an Order # (e.g. #1001) to fetch from Shopify Admin.",
+        });
+      }
+      const res = await lookupAndSyncShopifyOrderByNumber(auth, orderQuery);
+      if (res.syncedOrdersCount === 0) {
+        return json<DashboardActionResult>({
+          ok: false,
+          notice: `No Shopify order matching "${orderQuery}" was found in Store Admin. You can also register external Stripe/PayPal orders via "Add Custom Dispute Case".`,
+        });
+      }
+      return json<DashboardActionResult>({
+        ok: true,
+        notice: `Fetched ${res.syncedOrdersCount} matching order(s) for "${orderQuery}" with live carrier & payment telemetry. Select a dispute reason below and click "Defend & Generate PDF".`,
+      });
+    }
+
+    // 3-b) 실시간 동기화된 실제 Shopify 주문에서 선택한 사유 코드로 차지백 방어 케이스 + 영문 반박 PDF 즉시 생성
     if (intent === "defend_store_order") {
       const syncedOrderId = String(formData.get("syncedOrderId") || "");
       const reason = String(formData.get("reason") || "FRAUDULENT");
@@ -230,17 +304,23 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     // 4) 실제 셀러가 외부 결제사(Stripe, PayPal, Shopify Payments) 분쟁 건을 직접 등록
     if (intent === "create_custom_dispute") {
-      const rawOrder = String(formData.get("orderNumber") || "").trim() || "#1101";
+      const rawOrder =
+        String(formData.get("orderNumber") || "").trim() || "#1101";
       const orderNumber = rawOrder.startsWith("#") ? rawOrder : `#${rawOrder}`;
       const reason = String(formData.get("reason") || "FRAUDULENT");
       const amount = Math.max(1, Number(formData.get("amount") || 125));
       const carrier = String(formData.get("carrier") || "UPS").trim() || "UPS";
-      const trackingNumber = String(formData.get("trackingNumber") || "").trim();
+      const trackingNumber = String(
+        formData.get("trackingNumber") || ""
+      ).trim();
+      const trackingUrl = String(formData.get("trackingUrl") || "").trim();
       const lineItemsSummary =
         String(formData.get("lineItemsSummary") || "").trim() ||
         "Fulfilled Store Merchandise";
       const buyerEmail = String(formData.get("buyerEmail") || "").trim();
-      const deliveryProofNote = String(formData.get("deliveryProofNote") || "").trim();
+      const deliveryProofNote = String(
+        formData.get("deliveryProofNote") || ""
+      ).trim();
       const dueInDays = Math.max(1, Number(formData.get("dueInDays") || 7));
 
       const policy = await ensureShopPolicy(auth.shop);
@@ -256,6 +336,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           dueDate: new Date(Date.now() + dueInDays * 24 * 60 * 60 * 1000),
           carrier,
           trackingNumber: trackingNumber || "TRACKED-ON-FILE",
+          trackingUrl,
           deliveryStatus: "DELIVERED",
           deliveredAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
           deliveryProofNote:
@@ -283,7 +364,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
     }
 
-    // 5) 1-Click Gemini AI 영문 반박 리포트 생성 후 상세 PDF/인쇄 뷰로 SPA 즉시 전환
+    // 5) 1-Click 영문 반박 리포트 생성 후 상세 PDF/인쇄 뷰로 SPA 즉시 전환
     if (intent === "generate_evidence") {
       const disputeId = String(formData.get("disputeId") || "");
       const { dispute } = await generateDisputeEvidencePackage(
@@ -340,7 +421,11 @@ function renderOrderFinancialBadge(status: string) {
     return <Badge tone="warning">Partially Refunded</Badge>;
   }
   if (upper.includes("REFUNDED") || upper === "VOIDED") {
-    return <Badge tone="critical">{upper === "VOIDED" ? "Voided" : "Refunded"}</Badge>;
+    return (
+      <Badge tone="critical">
+        {upper === "VOIDED" ? "Voided" : "Refunded"}
+      </Badge>
+    );
   }
   if (upper === "PAID") {
     return <Badge tone="success">Paid</Badge>;
@@ -355,6 +440,7 @@ export default function ChargebackDefenseDashboard() {
     billingApproved,
     simulatedDisputesCount,
     kpis,
+    vampRadar,
     syncedOrders,
     disputes,
   } = useLoaderData<typeof loader>();
@@ -368,6 +454,13 @@ export default function ChargebackDefenseDashboard() {
   const [showCustomModal, setShowCustomModal] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [orderSearchQuery, setOrderSearchQuery] = useState("");
+  const [selectedReasonByOrder, setSelectedReasonByOrder] = useState<
+    Record<string, string>
+  >({});
+  const [copiedPreventionId, setCopiedPreventionId] = useState<string | null>(
+    null
+  );
 
   // 수동 케이스 추가 폼 상태
   const [orderNumber, setOrderNumber] = useState("#1105");
@@ -375,6 +468,7 @@ export default function ChargebackDefenseDashboard() {
   const [amount, setAmount] = useState("189.00");
   const [carrier, setCarrier] = useState(defaultCarrier);
   const [trackingNumber, setTrackingNumber] = useState("1Z999AA101948271");
+  const [trackingUrl, setTrackingUrl] = useState("");
   const [lineItemsSummary, setLineItemsSummary] = useState(
     "1x Signature Leather Weekender Bag"
   );
@@ -385,7 +479,6 @@ export default function ChargebackDefenseDashboard() {
 
   const isBusy = navigation.state !== "idle";
 
-  // 증빙 생성 직후 HTTP 302 바운스 없이 순수 Remix SPA 네비게이션으로 상세 뷰 진입
   useEffect(() => {
     if (actionData?.navigateToDisputeId) {
       navigate(
@@ -398,7 +491,7 @@ export default function ChargebackDefenseDashboard() {
     }
   }, [actionData, location.search, navigate]);
 
-  // Shopify Admin의 다른 탭에서 신규 주문/송장/환불 발생 시 새로고침 없이 4.5초 내에 실시간 자동 반영
+  // 사용자가 검색창이나 모달에 입력 중이 아닐 때만 4.5초 주기로 조용히 백그라운드 동기화
   useEffect(() => {
     if (typeof window === "undefined") return;
     const interval = window.setInterval(() => {
@@ -407,13 +500,20 @@ export default function ChargebackDefenseDashboard() {
         navigation.state === "idle" &&
         revalidator.state === "idle" &&
         !showCustomModal &&
-        !downloadingId
+        !downloadingId &&
+        !orderSearchQuery.trim()
       ) {
         revalidator.revalidate();
       }
     }, 4500);
     return () => window.clearInterval(interval);
-  }, [navigation.state, revalidator, showCustomModal, downloadingId]);
+  }, [
+    navigation.state,
+    revalidator,
+    showCustomModal,
+    downloadingId,
+    orderSearchQuery,
+  ]);
 
   async function handleDirectPdfDownload(disputeId: string, orderNum: string) {
     try {
@@ -430,6 +530,61 @@ export default function ChargebackDefenseDashboard() {
       );
     } finally {
       setDownloadingId(null);
+    }
+  }
+
+  function handleExportDisputesCsv() {
+    if (typeof window === "undefined" || disputes.length === 0) return;
+    const esc = (v: string | number | boolean) =>
+      `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const header = [
+      "Order Number",
+      "Dispute Reason",
+      "Network Rule",
+      "Currency",
+      "Amount",
+      "Status",
+      "Carrier",
+      "Tracking Number",
+      "Delivery Status",
+      "Response Due Date",
+      "Evidence PDF Ready",
+      "Case Type",
+    ].join(",");
+    const rows = disputes.map((d) => {
+      const meta = formatDisputeReasonLabel(d.reason);
+      return [
+        esc(d.orderNumber),
+        esc(d.reason),
+        esc(meta.networkCode),
+        esc(d.currency),
+        esc(d.amount.toFixed(2)),
+        esc(d.status),
+        esc(d.carrier),
+        esc(d.trackingNumber),
+        esc(d.deliveryStatus),
+        esc(d.dueDate.slice(0, 10)),
+        esc(d.hasEvidence ? "YES" : "NO"),
+        esc(d.isSimulated ? "SIMULATED" : "LIVE"),
+      ].join(",");
+    });
+    const csvContent = "\uFEFF" + [header, ...rows].join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `DisputeShield-Cases-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  async function handleCopyPreventionEmail(id: string, template: string) {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      await navigator.clipboard.writeText(template);
+      setCopiedPreventionId(id);
+      setTimeout(() => setCopiedPreventionId(null), 3000);
     }
   }
 
@@ -460,8 +615,8 @@ export default function ChargebackDefenseDashboard() {
 
   return (
     <Page
-      title="Chargeback Defense & Evidence Center"
-      subtitle="Automatically assemble Visa & Mastercard compelling evidence packets, AI English rebuttal PDFs, and repeat refunder alerts"
+      title="Chargeback Defense & Pre-Dispute Prevention Center"
+      subtitle="Visa Compelling Evidence 3.0 & Mastercard multi-exhibit PDF generator, VAMP 0.65% threshold monitor, and INR prevention alerts"
       primaryAction={
         <Form method="post">
           <input type="hidden" name="intent" value="simulate_chargeback" />
@@ -475,6 +630,14 @@ export default function ChargebackDefenseDashboard() {
           content: showCustomModal ? "Hide Case Form" : "Add Custom Dispute Case",
           onAction: () => setShowCustomModal((v) => !v),
         },
+        ...(disputes.length > 0
+          ? [
+              {
+                content: "Export Disputes CSV",
+                onAction: handleExportDisputesCsv,
+              },
+            ]
+          : []),
         {
           content: "Watchlist",
           onAction: () =>
@@ -489,9 +652,9 @@ export default function ChargebackDefenseDashboard() {
             tone="success"
           >
             <p>
-              Your 7-day free trial is active. Automated chargeback defense,
-              1-click Gemini AI rebuttal PDFs, and repeat refunder alerts are
-              fully unlocked.
+              Your 7-day free trial is active. Forensic order extraction,
+              4-exhibit bank-ready English Rebuttal PDFs, Visa VAMP compliance
+              monitoring, and repeat refunder alerts are unlocked.
             </p>
           </Banner>
         )}
@@ -596,72 +759,230 @@ export default function ChargebackDefenseDashboard() {
           </Card>
         </InlineGrid>
 
-        {/* 빠른 동기화 및 데모 툴바 */}
+        {/* 2027 Visa VAMP 비율 건강도 & 플랜 ROI 보호 레이더 (분쟁이 없는 날에도 셀러에게 상시 경영 지표 제공) */}
         <Card>
-          <InlineStack align="space-between" blockAlign="center" gap="300">
-            <BlockStack gap="050">
+          <InlineGrid columns={{ xs: 1, md: 2 }} gap="400">
+            <BlockStack gap="150">
               <InlineStack gap="200" blockAlign="center">
                 <Text as="h2" variant="headingSm">
-                  Real-Time Store Order Sync &amp; 1-Click Chargeback Defense
+                  Visa VAMP Acquirer Threshold Monitor (0.65% Rule)
                 </Text>
-                <Badge tone="success">
-                  {syncedOrders.length > 0
-                    ? `Live Synced • Latest ${latestSyncedOrder?.orderNumber}`
-                    : "Real-Time Webhook + GraphQL Active"}
+                <Badge
+                  tone={
+                    vampRadar.vampStatus === "SAFE"
+                      ? "success"
+                      : vampRadar.vampStatus === "EARLY_WARNING"
+                        ? "warning"
+                        : "critical"
+                  }
+                >
+                  {vampRadar.vampStatus === "SAFE"
+                    ? `Safe Zone (${vampRadar.disputeRatePercent.toFixed(2)}%)`
+                    : vampRadar.vampStatus === "EARLY_WARNING"
+                      ? `Early Warning (${vampRadar.disputeRatePercent.toFixed(2)}%)`
+                      : `Critical >0.90% (${vampRadar.disputeRatePercent.toFixed(2)}%)`}
                 </Badge>
               </InlineStack>
               <Text as="p" variant="bodySm" tone="subdued">
-                New Shopify orders, tracking numbers, and refunds sync
-                automatically in real time. Defend any synced store order below
-                in one click, add external gateway disputes (Stripe / PayPal),
-                or simulate a test chargeback.
+                Live store dispute rate across{" "}
+                <strong>{vampRadar.realDisputesCount}</strong> real dispute(s)
+                ({vampRadar.orderBaselineCount} synced store orders; simulated
+                test cases excluded).{" "}
+                {vampRadar.vampStatus === "SAFE"
+                  ? `Payout account is healthy below Visa's 0.65% VAMP monitoring threshold.`
+                  : `Submit compelling evidence PDFs promptly and resolve unfulfilled orders below to protect gateway payouts.`}
               </Text>
             </BlockStack>
-            <ButtonGroup>
-              <Form method="post">
-                <input type="hidden" name="intent" value="sync_live_orders" />
-                <Button submit loading={isBusy}>
-                  Sync Store Orders
-                </Button>
-              </Form>
-              {simulatedDisputesCount > 0 ? (
-                <Form method="post">
-                  <input
-                    type="hidden"
-                    name="intent"
-                    value="clear_simulated_cases"
-                  />
-                  <Button submit loading={isBusy}>
-                    {`Clear Simulated (${simulatedDisputesCount})`}
-                  </Button>
-                </Form>
-              ) : (
-                <Form method="post">
-                  <input
-                    type="hidden"
-                    name="intent"
-                    value="seed_sample_cases"
-                  />
-                  <Button submit loading={isBusy}>
-                    Load Sample Cases
-                  </Button>
-                </Form>
-              )}
-              <Form method="post">
-                <input
-                  type="hidden"
-                  name="intent"
-                  value="simulate_chargeback"
-                />
-                <Button submit variant="primary" loading={isBusy}>
-                  Simulate New Chargeback
-                </Button>
-              </Form>
-            </ButtonGroup>
-          </InlineStack>
+
+            <BlockStack gap="150">
+              <InlineStack gap="200" blockAlign="center">
+                <Text as="h2" variant="headingSm">
+                  Representment &amp; Fee Savings ROI
+                </Text>
+                <Badge tone="info">
+                  {kpis.evidenceReadyCount > 0
+                    ? `+$${vampRadar.estimatedDisputeFeesSavedUsd} Network Fees Defended`
+                    : "Unlimited $0 Commission"}
+                </Badge>
+              </InlineStack>
+              <Text as="p" variant="bodySm" tone="subdued">
+                Unlike 25%-commission recovery agencies, DisputeShield charges
+                0% commission on won disputes—defending{" "}
+                <strong>
+                  {formatStoreCurrency(kpis.totalProtectedAmount, currency)}
+                </strong>{" "}
+                in order revenue plus{" "}
+                <strong>${vampRadar.estimatedDisputeFeesSavedUsd}</strong> in
+                card-network dispute fee exposure.
+              </Text>
+            </BlockStack>
+          </InlineGrid>
         </Card>
 
-        {/* 실시간 동기화된 실제 Shopify 스토어 주문 목록 — 1클릭 증빙 PDF 즉시 생성 */}
+        {/* 사전 차지백 예방 레이더: 결제 완료 후 미출고/송장 누락 주문 조기 경보 + 1클릭 고객 안심 이메일 복사 */}
+        {vampRadar.preDisputeAtRiskOrders.length > 0 && (
+          <Card>
+            <BlockStack gap="300">
+              <InlineStack align="space-between" blockAlign="center">
+                <InlineStack gap="200" blockAlign="center">
+                  <Text as="h2" variant="headingSm">
+                    Pre-Dispute Prevention Alerts — Stop INR Chargebacks Before
+                    Filing
+                  </Text>
+                  <Badge tone="warning">
+                    {`${vampRadar.preDisputeAtRiskOrders.length} Order(s) Need Tracking`}
+                  </Badge>
+                </InlineStack>
+              </InlineStack>
+              <Text as="p" variant="bodySm" tone="subdued">
+                Over 40% of friendly-fraud chargebacks (&ldquo;Product Not
+                Received&rdquo; — Visa 13.1) occur when paid orders wait 24–48h+
+                without a tracking update. Send a proactive tracking update or
+                attach carrier tracking in Shopify Admin:
+              </Text>
+              <BlockStack gap="200">
+                {vampRadar.preDisputeAtRiskOrders.map((riskOrd) => (
+                  <Box
+                    key={riskOrd.id}
+                    background="bg-surface-secondary"
+                    padding="300"
+                    borderRadius="200"
+                  >
+                    <InlineStack
+                      align="space-between"
+                      blockAlign="center"
+                      gap="300"
+                    >
+                      <BlockStack gap="050">
+                        <InlineStack gap="200" blockAlign="center">
+                          <Text as="span" variant="bodyMd" fontWeight="bold">
+                            {riskOrd.orderNumber} (
+                            {formatStoreCurrency(
+                              riskOrd.amount,
+                              riskOrd.currency
+                            )}
+                            )
+                          </Text>
+                          <Badge tone="attention">
+                            {riskOrd.fulfillmentStatus}
+                          </Badge>
+                        </InlineStack>
+                        <Text as="span" variant="bodySm" tone="subdued">
+                          {riskOrd.issueLabel}
+                        </Text>
+                      </BlockStack>
+                      <Button
+                        size="slim"
+                        onClick={() =>
+                          handleCopyPreventionEmail(
+                            riskOrd.id,
+                            riskOrd.proactiveEmailTemplate
+                          )
+                        }
+                      >
+                        {copiedPreventionId === riskOrd.id
+                          ? "Copied Buyer Update!"
+                          : "Copy Proactive Buyer Email"}
+                      </Button>
+                    </InlineStack>
+                  </Box>
+                ))}
+              </BlockStack>
+            </BlockStack>
+          </Card>
+        )}
+
+        {/* 실시간 주문 동기화, 과거 주문 번호(#) 직접 검색 및 데모 툴바 */}
+        <Card>
+          <BlockStack gap="300">
+            <InlineStack align="space-between" blockAlign="center" gap="300">
+              <BlockStack gap="050">
+                <InlineStack gap="200" blockAlign="center">
+                  <Text as="h2" variant="headingSm">
+                    Real-Time Store Order Sync &amp; Historical Order Lookup
+                  </Text>
+                  <Badge tone="success">
+                    {syncedOrders.length > 0
+                      ? `Live Synced • Latest ${latestSyncedOrder?.orderNumber}`
+                      : "Real-Time Webhook + GraphQL Active"}
+                  </Badge>
+                </InlineStack>
+                <Text as="p" variant="bodySm" tone="subdued">
+                  Pull any recent or 30–120 day historical Shopify order by
+                  Order # (extracts live AVS/CVV, card brand, items, and carrier
+                  tracking URL automatically), or test with 1-click simulation.
+                </Text>
+              </BlockStack>
+              <ButtonGroup>
+                <Form method="post">
+                  <input type="hidden" name="intent" value="sync_live_orders" />
+                  <Button submit loading={isBusy}>
+                    Sync Store Orders
+                  </Button>
+                </Form>
+                {simulatedDisputesCount > 0 ? (
+                  <Form method="post">
+                    <input
+                      type="hidden"
+                      name="intent"
+                      value="clear_simulated_cases"
+                    />
+                    <Button submit loading={isBusy}>
+                      {`Clear Simulated (${simulatedDisputesCount})`}
+                    </Button>
+                  </Form>
+                ) : (
+                  <Form method="post">
+                    <input
+                      type="hidden"
+                      name="intent"
+                      value="seed_sample_cases"
+                    />
+                    <Button submit loading={isBusy}>
+                      Load Sample Cases
+                    </Button>
+                  </Form>
+                )}
+                <Form method="post">
+                  <input
+                    type="hidden"
+                    name="intent"
+                    value="simulate_chargeback"
+                  />
+                  <Button submit variant="primary" loading={isBusy}>
+                    Simulate New Chargeback
+                  </Button>
+                </Form>
+              </ButtonGroup>
+            </InlineStack>
+
+            <Form method="post">
+              <input
+                type="hidden"
+                name="intent"
+                value="lookup_shopify_order"
+              />
+              <InlineStack gap="200" blockAlign="end">
+                <div style={{ flex: 1, maxWidth: "360px" }}>
+                  <TextField
+                    label="Fetch Any Historical Shopify Order by #"
+                    labelHidden
+                    name="orderQuery"
+                    value={orderSearchQuery}
+                    onChange={setOrderSearchQuery}
+                    placeholder="Search Shopify Order # (e.g. #1001) to extract proof..."
+                    autoComplete="off"
+                  />
+                </div>
+                <Button submit loading={isBusy}>
+                  Fetch Order Proof
+                </Button>
+              </InlineStack>
+            </Form>
+          </BlockStack>
+        </Card>
+
+        {/* 실시간 동기화된 실제 Shopify 스토어 주문 목록 — 사유 코드 선택 + 1클릭 증빙 PDF 즉시 생성 */}
         {syncedOrders.length > 0 && (
           <Card padding="0">
             <Box padding="400">
@@ -671,12 +992,13 @@ export default function ChargebackDefenseDashboard() {
                     <Text as="h2" variant="headingMd">
                       Live Synced Store Orders ({syncedOrders.length})
                     </Text>
-                    <Badge tone="info">Real Store Telemetry</Badge>
+                    <Badge tone="info">Forensic Store Telemetry</Badge>
                   </InlineStack>
                   <Text as="p" variant="bodySm" tone="subdued">
-                    Select any real Shopify order below to assemble a bank-ready
-                    English Chargeback Rebuttal PDF using its live items,
-                    amount, and carrier tracking.
+                    Choose the bank&rsquo;s chargeback reason code for any real
+                    Shopify order below and click{" "}
+                    <strong>Defend &amp; Generate PDF</strong> to build a
+                    4-exhibit representment dossier.
                   </Text>
                 </BlockStack>
               </InlineStack>
@@ -691,102 +1013,139 @@ export default function ChargebackDefenseDashboard() {
               }}
               headings={[
                 { title: "Order #" },
-                { title: "Items" },
+                { title: "Items & Card Auth" },
                 { title: "Order Total" },
-                { title: "Payment / Refund" },
-                { title: "Fulfillment & Tracking" },
-                { title: "1-Click Defense" },
+                { title: "Payment" },
+                { title: "Carrier Tracking" },
+                { title: "Reason & 1-Click Defense" },
               ]}
             >
-              {syncedOrders.slice(0, 8).map((ord, idx) => (
-                <IndexTable.Row id={ord.id} key={ord.id} position={idx}>
-                  <IndexTable.Cell>
-                    <Text as="span" variant="bodyMd" fontWeight="bold">
-                      {ord.orderNumber}
-                    </Text>
-                  </IndexTable.Cell>
-                  <IndexTable.Cell>
-                    <Text as="span" variant="bodySm" tone="subdued">
-                      {ord.lineItemsSummary.slice(0, 42)}
-                      {ord.lineItemsSummary.length > 42 ? "..." : ""}
-                    </Text>
-                  </IndexTable.Cell>
-                  <IndexTable.Cell>
-                    <Text as="span" variant="bodyMd" fontWeight="semibold">
-                      {formatStoreCurrency(ord.amount, ord.currency)}
-                    </Text>
-                  </IndexTable.Cell>
-                  <IndexTable.Cell>
-                    {renderOrderFinancialBadge(ord.financialStatus)}
-                  </IndexTable.Cell>
-                  <IndexTable.Cell>
-                    <Text as="span" variant="bodySm">
-                      {ord.trackingNumber
-                        ? `${ord.carrier} #${ord.trackingNumber.slice(0, 16)}`
-                        : ord.fulfillmentStatus}
-                    </Text>
-                  </IndexTable.Cell>
-                  <IndexTable.Cell>
-                    {ord.linkedDisputeId ? (
-                      <Button
-                        size="slim"
-                        onClick={() =>
-                          navigate(
-                            preserveEmbeddedSearch(
-                              `/app/disputes/${ord.linkedDisputeId}`,
-                              location.search
-                            )
-                          )
-                        }
-                      >
-                        Open Evidence Packet
-                      </Button>
-                    ) : (
-                      <Form method="post">
-                        <input
-                          type="hidden"
-                          name="intent"
-                          value="defend_store_order"
-                        />
-                        <input
-                          type="hidden"
-                          name="syncedOrderId"
-                          value={ord.id}
-                        />
-                        <input
-                          type="hidden"
-                          name="reason"
-                          value="FRAUDULENT"
-                        />
+              {syncedOrders.slice(0, 10).map((ord, idx) => {
+                const chosenReason =
+                  selectedReasonByOrder[ord.id] || "FRAUDULENT";
+                return (
+                  <IndexTable.Row id={ord.id} key={ord.id} position={idx}>
+                    <IndexTable.Cell>
+                      <Text as="span" variant="bodyMd" fontWeight="bold">
+                        {ord.orderNumber}
+                      </Text>
+                    </IndexTable.Cell>
+                    <IndexTable.Cell>
+                      <BlockStack gap="050">
+                        <Text as="span" variant="bodySm">
+                          {ord.lineItemsSummary.slice(0, 38)}
+                          {ord.lineItemsSummary.length > 38 ? "..." : ""}
+                        </Text>
+                        {(ord.avsResultCode ||
+                          ord.cvvResultCode ||
+                          ord.cardCompany) && (
+                          <Text as="span" variant="bodySm" tone="subdued">
+                            {[
+                              ord.cardCompany,
+                              ord.avsResultCode
+                                ? `AVS:${ord.avsResultCode}`
+                                : "",
+                              ord.cvvResultCode
+                                ? `CVV:${ord.cvvResultCode}`
+                                : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" • ")}
+                          </Text>
+                        )}
+                      </BlockStack>
+                    </IndexTable.Cell>
+                    <IndexTable.Cell>
+                      <Text as="span" variant="bodyMd" fontWeight="semibold">
+                        {formatStoreCurrency(ord.amount, ord.currency)}
+                      </Text>
+                    </IndexTable.Cell>
+                    <IndexTable.Cell>
+                      {renderOrderFinancialBadge(ord.financialStatus)}
+                    </IndexTable.Cell>
+                    <IndexTable.Cell>
+                      <Text as="span" variant="bodySm">
+                        {ord.trackingNumber
+                          ? `${ord.carrier} #${ord.trackingNumber.slice(0, 16)}`
+                          : ord.fulfillmentStatus}
+                      </Text>
+                    </IndexTable.Cell>
+                    <IndexTable.Cell>
+                      {ord.linkedDisputeId ? (
                         <Button
-                          submit
                           size="slim"
-                          variant="primary"
-                          loading={isBusy}
+                          onClick={() =>
+                            navigate(
+                              preserveEmbeddedSearch(
+                                `/app/disputes/${ord.linkedDisputeId}`,
+                                location.search
+                              )
+                            )
+                          }
                         >
-                          Defend &amp; Generate PDF
+                          Open Evidence Packet
                         </Button>
-                      </Form>
-                    )}
-                  </IndexTable.Cell>
-                </IndexTable.Row>
-              ))}
+                      ) : (
+                        <Form method="post">
+                          <input
+                            type="hidden"
+                            name="intent"
+                            value="defend_store_order"
+                          />
+                          <input
+                            type="hidden"
+                            name="syncedOrderId"
+                            value={ord.id}
+                          />
+                          <input
+                            type="hidden"
+                            name="reason"
+                            value={chosenReason}
+                          />
+                          <InlineStack gap="150" wrap={false} blockAlign="center">
+                            <div style={{ minWidth: "155px" }}>
+                              <Select
+                                label="Dispute Reason"
+                                labelHidden
+                                options={DISPUTE_REASON_OPTIONS}
+                                value={chosenReason}
+                                onChange={(val) =>
+                                  setSelectedReasonByOrder((prev) => ({
+                                    ...prev,
+                                    [ord.id]: val,
+                                  }))
+                                }
+                              />
+                            </div>
+                            <Button
+                              submit
+                              size="slim"
+                              variant="primary"
+                              loading={isBusy}
+                            >
+                              Defend &amp; Generate PDF
+                            </Button>
+                          </InlineStack>
+                        </Form>
+                      )}
+                    </IndexTable.Cell>
+                  </IndexTable.Row>
+                );
+              })}
             </IndexTable>
           </Card>
         )}
 
-        {/* 실제 셀러용 수동 분쟁 케이스 빠른 생성 패널 */}
+        {/* 실제 셀러용 수동 분쟁 케이스 빠른 생성 패널 (외부 Stripe / PayPal 등) */}
         {showCustomModal && (
           <Card>
-            <Form
-              method="post"
-              onSubmit={() => setShowCustomModal(false)}
-            >
+            <Form method="post" onSubmit={() => setShowCustomModal(false)}>
               <input type="hidden" name="intent" value="create_custom_dispute" />
               <BlockStack gap="400">
                 <InlineStack align="space-between" blockAlign="center">
                   <Text as="h2" variant="headingMd">
-                    Create Dispute Defense Case (Shopify Payments / Stripe / PayPal)
+                    Create Dispute Defense Case (Shopify Payments / Stripe /
+                    PayPal)
                   </Text>
                   <Button
                     variant="plain"
@@ -807,28 +1166,7 @@ export default function ChargebackDefenseDashboard() {
                     <Select
                       label="Chargeback Reason Code"
                       name="reason"
-                      options={[
-                        {
-                          label: "Fraudulent (Visa 10.4 / MC 4837)",
-                          value: "FRAUDULENT",
-                        },
-                        {
-                          label: "Product Not Received (Visa 13.1 / MC 4855)",
-                          value: "PRODUCT_NOT_RECEIVED",
-                        },
-                        {
-                          label: "Product Unacceptable (Visa 13.3 / MC 4853)",
-                          value: "PRODUCT_UNACCEPTABLE",
-                        },
-                        {
-                          label: "Subscription Canceled (Visa 13.2 / MC 4841)",
-                          value: "SUBSCRIPTION_CANCELED",
-                        },
-                        {
-                          label: "Credit Not Processed (Visa 13.6 / MC 4860)",
-                          value: "CREDIT_NOT_PROCESSED",
-                        },
-                      ]}
+                      options={DISPUTE_REASON_OPTIONS}
                       value={reason}
                       onChange={setReason}
                     />
@@ -858,12 +1196,12 @@ export default function ChargebackDefenseDashboard() {
                       autoComplete="off"
                     />
                     <TextField
-                      label="Buyer Email (Optional — auto-hashed for Watchlist)"
-                      name="buyerEmail"
-                      value={buyerEmail}
-                      onChange={setBuyerEmail}
+                      label="Carrier Tracking URL (Optional)"
+                      name="trackingUrl"
+                      value={trackingUrl}
+                      onChange={setTrackingUrl}
                       autoComplete="off"
-                      placeholder="buyer@domain.com"
+                      placeholder="https://www.ups.com/track?tracknum=..."
                     />
                   </FormLayout.Group>
                   <FormLayout.Group>
@@ -880,6 +1218,14 @@ export default function ChargebackDefenseDashboard() {
                       value={deliveryProofNote}
                       onChange={setDeliveryProofNote}
                       autoComplete="off"
+                    />
+                    <TextField
+                      label="Buyer Email (Optional — auto-hashed for Watchlist)"
+                      name="buyerEmail"
+                      value={buyerEmail}
+                      onChange={setBuyerEmail}
+                      autoComplete="off"
+                      placeholder="buyer@domain.com"
                     />
                   </FormLayout.Group>
                   <InlineStack align="end" gap="200">
@@ -916,17 +1262,17 @@ export default function ChargebackDefenseDashboard() {
                 <p>
                   {syncedOrders.length > 0 ? (
                     <>
-                      Click <strong>Defend &amp; Generate PDF</strong> on any
-                      live store order above, or click{" "}
-                      <strong>Simulate New Chargeback</strong> to test AI
-                      English rebuttal PDF generation right away.
+                      Select a dispute reason on any live store order above and
+                      click <strong>Defend &amp; Generate PDF</strong>, or click{" "}
+                      <strong>Simulate New Chargeback</strong> to test
+                      multi-exhibit PDF generation right away.
                     </>
                   ) : (
                     <>
                       Click <strong>Simulate New Chargeback</strong> or{" "}
                       <strong>Load Sample Cases</strong> above to test 1-click
-                      AI English rebuttal PDF generation and repeat refunder
-                      alerts immediately.
+                      4-exhibit English Rebuttal PDF generation and repeat
+                      refunder alerts immediately.
                     </>
                   )}
                 </p>

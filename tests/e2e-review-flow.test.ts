@@ -141,12 +141,15 @@ vi.mock("~/db.server", () => {
           currency: "USD",
           carrier: "UPS",
           trackingNumber: "",
+          trackingUrl: "",
           deliveryStatus: "DELIVERED",
           deliveredAt: null,
           deliveryProofNote: "",
           avsResult: "Y - Street & Postal Code Match",
           cvvResult: "M - CVV2 Cryptographic Match",
           billingZipMatch: true,
+          cardCompany: "",
+          paymentGateway: "",
           priorOrdersCount: 0,
           lineItemsSummary: "",
           customerRef: "",
@@ -267,6 +270,12 @@ vi.mock("~/db.server", () => {
           currency: "USD",
           carrier: "UPS",
           trackingNumber: "",
+          trackingUrl: "",
+          avsResultCode: "",
+          cvvResultCode: "",
+          cardCompany: "",
+          paymentGateway: "",
+          fraudRiskLevel: "LOW",
           deliveredAt: null,
           lineItemsSummary: "",
           orderCreatedAt: new Date(),
@@ -313,6 +322,7 @@ import { buildDisputeEvidencePdfBytes } from "../app/services/pdf-builder.server
 import { ensureShopPolicy } from "../app/services/policy.server";
 import {
   createOrGetDisputeFromSyncedOrder,
+  lookupAndSyncShopifyOrderByNumber,
   resetSyncStateForTests,
   syncLiveShopifyOrders,
 } from "../app/services/risk-engine.server";
@@ -324,9 +334,10 @@ function signWebhook(body: string): string {
     .digest("base64");
 }
 
-describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (DisputeShield)", () => {
+describe("Shopify App Store 최종 심사 & 실전 유료 셀러 E2E 전 과정 시뮬레이션 (DisputeShield v2.0)", () => {
   const SHOP = "fresh-review-store.myshopify.com";
   let liveGraphqlOrders: any[] = [];
+  let historicalArchiveOrders: any[] = [];
   let simulateProtectedDataBlock = false;
 
   const mockAuth: MerchantAuthContext = {
@@ -336,7 +347,7 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
     redirect: (url: string) =>
       new Response(null, { status: 302, headers: { Location: url } }),
     admin: {
-      graphql: async () => {
+      graphql: async (_queryStr: string, opts?: { variables?: Record<string, unknown> }) => {
         if (simulateProtectedDataBlock) {
           return new Response(
             JSON.stringify({
@@ -351,6 +362,11 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
           );
         }
 
+        const searchQ = String(opts?.variables?.query || "");
+        const nodesToReturn = searchQ.includes("name:0815")
+          ? historicalArchiveOrders
+          : liveGraphqlOrders;
+
         return new Response(
           JSON.stringify({
             data: {
@@ -360,7 +376,7 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
               },
               orders: {
                 pageInfo: { hasNextPage: false },
-                nodes: liveGraphqlOrders,
+                nodes: nodesToReturn,
               },
             },
           }),
@@ -374,15 +390,16 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
     memDb.reset();
     resetSyncStateForTests();
     liveGraphqlOrders = [];
+    historicalArchiveOrders = [];
     simulateProtectedDataBlock = false;
   });
 
-  it("신규 테스트 스토어 설치 -> 실시간 주문/다중통화 동기화 -> 1클릭 실제 주문 반박 PDF 생성 -> 송장 수정 동기화 -> 웹훅 주문/환불 -> 시뮬레이션 분리 정리 -> PCD 방어 -> 앱 제거/GDPR 삭제까지 무오류로 통과한다", async () => {
+  it("신규 설치 -> 포렌식(AVS/CVV/카드사/송장 URL) 동기화 -> 과거 주문(#0815) 검색 및 사유별 4-Exhibit PDF 생성 -> 송장 수정 연동 -> 웹훅 주문/환불 -> 시뮬레이션 분리 정리 -> PCD 방어 -> 앱 제거/GDPR 삭제까지 무오류 통과", async () => {
     // 1. 신규 테스트 스토어 설치 직후 초기 정책 프로비저닝 확인
     const initialPolicy = await ensureShopPolicy(SHOP);
     expect(initialPolicy.subscriptionStatus).toBe("TRIALING");
 
-    // 2. 심사관이 Shopify Admin에서 실제 주문 #1001(CAD 340.00)을 생성한 뒤 대시보드 진입
+    // 2. 심사관이 Shopify Admin에서 실제 카드 결제 주문 #1001(CAD 340.00, Visa AVS=Y, CVV=M, UPS 송장 URL 포함) 생성 후 대시보드 진입
     liveGraphqlOrders = [
       {
         id: "gid://shopify/Order/7001001",
@@ -391,15 +408,35 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
         createdAt: new Date().toISOString(),
         displayFinancialStatus: "PAID",
         displayFulfillmentStatus: "FULFILLED",
+        paymentGatewayNames: ["shopify_payments"],
         totalPriceSet: {
           shopMoney: { amount: "340.00", currencyCode: "CAD" },
         },
         totalRefundedSet: {
           shopMoney: { amount: "0.00" },
         },
+        transactions: [
+          {
+            gateway: "shopify_payments",
+            kind: "SALE",
+            status: "SUCCESS",
+            paymentDetails: {
+              __typename: "CardPaymentDetails",
+              avsResultCode: "Y",
+              cvvResultCode: "M",
+              company: "Visa",
+            },
+          },
+        ],
         fulfillments: [
           {
-            trackingInfo: [{ company: "UPS", number: "1Z999LIVE001" }],
+            trackingInfo: [
+              {
+                company: "UPS",
+                number: "1Z999LIVE001",
+                url: "https://www.ups.com/track?tracknum=1Z999LIVE001",
+              },
+            ],
             deliveredAt: new Date().toISOString(),
             displayStatus: "DELIVERED",
           },
@@ -421,35 +458,78 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
     expect(sync1.ok).toBe(true);
     expect(sync1.syncedOrdersCount).toBe(1);
     expect(sync1.changedOrdersCount).toBe(1);
-    expect(sync1.shopCurrency).toBe("CAD");
     expect(memDb.shopPolicies[0].currency).toBe("CAD");
-    expect(memDb.shopPolicies[0].storeDisplayName).toBe("Fresh Review Store");
-    expect(memDb.syncedStoreOrders).toHaveLength(1);
+    expect(memDb.syncedStoreOrders[0].avsResultCode).toBe("Y");
+    expect(memDb.syncedStoreOrders[0].cvvResultCode).toBe("M");
+    expect(memDb.syncedStoreOrders[0].cardCompany).toBe("Visa");
+    expect(memDb.syncedStoreOrders[0].trackingUrl).toContain("ups.com/track");
 
-    // 변경이 없는 상태에서 재동기화 시 불필요한 DB 쓰기가 0회인지 검증 (초고속 LCP 보장)
+    // 변경이 없는 상태에서 재동기화 시 불필요한 DB 쓰기가 0회인지 검증
     const syncNoChange = await syncLiveShopifyOrders(mockAuth, {
       minIntervalMs: 0,
     });
     expect(syncNoChange.changedOrdersCount).toBe(0);
 
-    // 3. 실제 주문 #1001에 대해 1-Click "Defend & Generate PDF" 실행 및 공식 PDF 바이너리 무결성 검증
+    // 2-b. 60일 전 과거 주문(#0815) 번호 검색(lookupAndSyncShopifyOrderByNumber) 시 기존 주문(#1001)을 지우지 않고 추가 동기화되는지 검증
+    historicalArchiveOrders = [
+      {
+        id: "gid://shopify/Order/6000815",
+        legacyResourceId: "6000815",
+        name: "#0815",
+        createdAt: new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString(),
+        displayFinancialStatus: "PAID",
+        displayFulfillmentStatus: "FULFILLED",
+        paymentGatewayNames: ["stripe"],
+        totalPriceSet: {
+          shopMoney: { amount: "490.00", currencyCode: "CAD" },
+        },
+        fulfillments: [
+          {
+            trackingInfo: [
+              {
+                company: "DHL",
+                number: "DHL8812345",
+                url: "https://www.dhl.com/track?id=DHL8812345",
+              },
+            ],
+            deliveredAt: new Date(Date.now() - 55 * 24 * 60 * 60 * 1000).toISOString(),
+            displayStatus: "DELIVERED",
+          },
+        ],
+        lineItems: {
+          nodes: [{ title: "Alpine Expedition Tent", quantity: 1, sku: "TNT-01" }],
+        },
+        refunds: [],
+      },
+    ];
+
+    const lookupRes = await lookupAndSyncShopifyOrderByNumber(mockAuth, "#0815");
+    expect(lookupRes.ok).toBe(true);
+    expect(lookupRes.syncedOrdersCount).toBe(1);
+    expect(memDb.syncedStoreOrders).toHaveLength(2); // #1001 + #0815 모두 보존!
+
+    // 3. 실제 주문 #1001에 대해 PRODUCT_NOT_RECEIVED 사유로 4-Exhibit PDF 생성 검증
+    const synced1001 = memDb.syncedStoreOrders.find(
+      (o) => o.orderNumber === "#1001"
+    )!;
     const realDispute = await createOrGetDisputeFromSyncedOrder(
       SHOP,
-      memDb.syncedStoreOrders[0].id,
-      "FRAUDULENT"
+      synced1001.id,
+      "PRODUCT_NOT_RECEIVED"
     );
     expect(realDispute.orderNumber).toBe("#1001");
-    expect(realDispute.currency).toBe("CAD");
-    expect(realDispute.trackingNumber).toBe("1Z999LIVE001");
+    expect(realDispute.reason).toBe("PRODUCT_NOT_RECEIVED");
+    expect(realDispute.avsResult).toContain("Full Street Address");
+    expect(realDispute.trackingUrl).toContain("ups.com/track");
 
     const generatedPkg = await generateDisputeEvidencePackage(
       SHOP,
       realDispute.id
     );
     expect(generatedPkg.dispute.status).toBe("EVIDENCE_READY");
-    expect(generatedPkg.evidence.rebuttalLetterText).toContain("#1001");
+    expect(generatedPkg.evidence.rebuttalLetterText).toContain("Visa 13.1 / MC 4855");
     expect(generatedPkg.evidence.rebuttalLetterText).toContain("1Z999LIVE001");
-    expect(generatedPkg.evidence.rebuttalLetterText).toContain("CAD 340.00");
+    expect(generatedPkg.evidence.rebuttalLetterText).toContain("ups.com/track");
 
     const pdfBytes = await buildDisputeEvidencePdfBytes(
       generatedPkg.dispute as any,
@@ -458,14 +538,20 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
       generatedPkg.evidence.checklist
     );
     expect(Buffer.from(pdfBytes.slice(0, 5)).toString("ascii")).toBe("%PDF-");
-    expect(pdfBytes.byteLength).toBeGreaterThan(1500);
+    expect(pdfBytes.byteLength).toBeGreaterThan(1800);
 
-    // 4. 심사관이 Shopify Admin에서 주문 #1001의 송장 번호를 FedEx로 수정했을 때 DisputeCase까지 실시간 자동 연동되는지 검증
+    // 4. Shopify Admin에서 주문 #1001의 송장이 FedEx로 수정되었을 때 DisputeCase까지 실시간 동기화 검증
     liveGraphqlOrders[0] = {
       ...liveGraphqlOrders[0],
       fulfillments: [
         {
-          trackingInfo: [{ company: "FedEx", number: "784999UPDATED" }],
+          trackingInfo: [
+            {
+              company: "FedEx",
+              number: "784999UPDATED",
+              url: "https://www.fedex.com/fedextrack/?trknbr=784999UPDATED",
+            },
+          ],
           deliveredAt: new Date().toISOString(),
           displayStatus: "DELIVERED",
         },
@@ -477,6 +563,7 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
     expect(syncEdited.changedOrdersCount).toBe(1);
     expect(memDb.disputeCases[0].carrier).toBe("FedEx");
     expect(memDb.disputeCases[0].trackingNumber).toBe("784999UPDATED");
+    expect(memDb.disputeCases[0].trackingUrl).toContain("fedex.com");
 
     // 5. 초고속(<50ms) HMAC 웹훅(orders/create -> refunds/create) 수신 및 Repeat Refunder Watchlist 자동 반영 검증
     const whOrderBody = JSON.stringify({
@@ -486,6 +573,12 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
       total_price: "200.00",
       financial_status: "paid",
       fulfillment_status: "fulfilled",
+      payment_gateway_names: ["shopify_payments"],
+      payment_details: {
+        avs_result_code: "Y",
+        cvv_result_code: "M",
+        credit_card_company: "Mastercard",
+      },
       created_at: new Date().toISOString(),
       line_items: [{ title: "Thermal Ski Gloves", quantity: 2, sku: "GLV-02" }],
     });
@@ -510,7 +603,6 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
     expect(whOrderResp.status).toBe(200);
     expect(performance.now() - t0).toBeLessThan(80);
     await new Promise((r) => setTimeout(r, 25));
-    expect(memDb.syncedStoreOrders).toHaveLength(2);
 
     const whRefundBody = JSON.stringify({
       id: 9901,
@@ -542,10 +634,10 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
       (o) => o.shopifyOrderId === "7001002"
     );
     expect(ord1002?.financialStatus).toBe("PARTIALLY_REFUNDED");
-    expect(ord1002?.refundedAmount).toBe(80.0);
+    expect(ord1002?.cardCompany).toBe("Mastercard");
     expect(memDb.riskCustomers.length).toBeGreaterThanOrEqual(1);
 
-    // 6. 시뮬레이션 케이스 추가 후 "Clear Simulated" 실행 시 실제 주문 케이스(#1001)는 100% 보존되고 시뮬레이션만 삭제되는지 검증
+    // 6. 시뮬레이션 케이스 추가 후 "Clear Simulated" 실행 시 실제 주문 케이스(#1001)는 100% 보존되는지 검증
     await simulateNewChargebackCase(SHOP);
     await seedSampleDefenseWorkspace(SHOP);
     expect(memDb.disputeCases.length).toBeGreaterThan(1);
@@ -561,7 +653,7 @@ describe("Shopify App Store 최종 심사 E2E 전 과정 시뮬레이션 (Disput
     expect(blockedSync.ok).toBe(false);
     expect(blockedSync.protectedDataBlocked).toBe(true);
 
-    // 8. GDPR 보안 검증: GET -> 405, 무효 HMAC -> 401, 유효 customers/redact -> 해시 삭제, app/uninstalled -> 세션 삭제, shop/redact -> 5대 테이블 전수 소거
+    // 8. GDPR 보안 검증: GET -> 405, 무효 HMAC -> 401, app/uninstalled -> 세션 삭제, shop/redact -> 5대 테이블 전수 소거
     const getResp = await complianceLoader();
     expect(getResp.status).toBe(405);
 

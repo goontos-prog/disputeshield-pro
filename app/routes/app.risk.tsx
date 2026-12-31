@@ -33,9 +33,14 @@ import {
   requireActiveSubscription,
   withDetailedLoaderError,
 } from "~/services/auth.server";
-import { seedSampleDefenseWorkspace } from "~/services/demo-simulator.server";
+import {
+  clearSimulatedWorkspaceData,
+  seedSampleDefenseWorkspace,
+  SIMULATED_SAMPLE_EMAILS,
+} from "~/services/demo-simulator.server";
 import { ensureShopPolicy } from "~/services/policy.server";
 import {
+  hashCustomerKey,
   recordBuyerIncident,
   syncLiveShopifyOrders,
 } from "~/services/risk-engine.server";
@@ -44,14 +49,20 @@ import { formatStoreCurrency } from "~/utils/currency";
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return withDetailedLoaderError("RiskWatchlistLoader", async () => {
     const auth = await requireActiveSubscription(request);
-    // 감시 목록 진입 시 실제 스토어 주문·환불 이력 자동 실시간 동기화
-    await syncLiveShopifyOrders(auth, { first: 25, minIntervalMs: 2500 });
+    await syncLiveShopifyOrders(auth, { first: 25, minIntervalMs: 3500 });
     const policy = await ensureShopPolicy(auth.shop);
 
     const customers = await prisma.riskCustomer.findMany({
       where: { shop: auth.shop },
       orderBy: [{ riskScore: "desc" }, { lastIncidentAt: "desc" }],
     });
+
+    const sampleKeySet = new Set(
+      SIMULATED_SAMPLE_EMAILS.map((email) => hashCustomerKey(auth.shop, email))
+    );
+    const sampleProfilesCount = customers.filter((c) =>
+      sampleKeySet.has(c.customerKey)
+    ).length;
 
     const highCount = customers.filter((c) => c.riskLevel === "HIGH").length;
     const mediumCount = customers.filter(
@@ -68,6 +79,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     return json({
       currency: policy.currency || "USD",
       signatureThreshold: policy.signatureThreshold,
+      sampleProfilesCount,
       stats: {
         highCount,
         mediumCount,
@@ -83,6 +95,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         }
         return {
           id: c.id,
+          isSample: sampleKeySet.has(c.customerKey),
           maskedIdentifier: c.maskedIdentifier,
           lastOrderNumber: c.lastOrderNumber,
           totalOrders: c.totalOrders,
@@ -110,9 +123,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     if (intent === "simulate_repeat_refunder") {
       const samplePool = [
-        { email: "jordan.mercer@gmail.com", order: "#1102", amt: 196.0, type: "REFUND" as const },
-        { email: "vanessa.kline@hotmail.com", order: "#1098", amt: 265.0, type: "DISPUTE" as const },
-        { email: "tyler.brooks@icloud.com", order: "#1095", amt: 148.5, type: "REFUND" as const },
+        {
+          email: "jordan.mercer@gmail.com",
+          order: "#1102",
+          amt: 196.0,
+          type: "REFUND" as const,
+        },
+        {
+          email: "vanessa.kline@hotmail.com",
+          order: "#1098",
+          amt: 265.0,
+          type: "DISPUTE" as const,
+        },
+        {
+          email: "tyler.brooks@icloud.com",
+          order: "#1095",
+          amt: 148.5,
+          type: "REFUND" as const,
+        },
       ];
       const existingCount = await prisma.riskCustomer.count({
         where: { shop: auth.shop },
@@ -150,6 +178,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return json({
         ok: true,
         notice: "Loaded sample repeat-refunder watchlist profiles.",
+      });
+    }
+
+    if (intent === "clear_sample_watchlist") {
+      const cleared = await clearSimulatedWorkspaceData(auth.shop);
+      return json({
+        ok: true,
+        notice: `Cleared ${cleared.clearedWatchlist} simulated watchlist profile(s). Real store buyer profiles remain intact.`,
       });
     }
 
@@ -236,7 +272,7 @@ function renderRiskBadge(level: string, score: number) {
 }
 
 export default function RepeatRefunderWatchlistPage() {
-  const { currency, signatureThreshold, stats, customers } =
+  const { currency, signatureThreshold, sampleProfilesCount, stats, customers } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
@@ -249,10 +285,54 @@ export default function RepeatRefunderWatchlistPage() {
 
   const isBusy = navigation.state !== "idle";
 
+  function handleExportWatchlistCsv() {
+    if (typeof window === "undefined" || customers.length === 0) return;
+    const esc = (v: string | number | boolean) =>
+      `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const header = [
+      "Masked Buyer Identifier",
+      "Last Order",
+      "Total Orders",
+      "Refund Count",
+      "Dispute Count",
+      "Total Claim Exposure",
+      "Currency",
+      "Risk Score",
+      "Risk Level",
+      "Signature Required",
+      "Recommended 3PL / Warehouse Action",
+    ].join(",");
+    const rows = customers.map((c) =>
+      [
+        esc(c.maskedIdentifier),
+        esc(c.lastOrderNumber),
+        esc(c.totalOrders),
+        esc(c.refundCount),
+        esc(c.disputeCount),
+        esc((c.totalRefundedAmount + c.totalDisputedAmount).toFixed(2)),
+        esc(currency),
+        esc(c.riskScore),
+        esc(c.riskLevel),
+        esc(c.requireSignature ? "YES" : "NO"),
+        esc(c.recommendedAction),
+      ].join(",")
+    );
+    const csvContent = "\uFEFF" + [header, ...rows].join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `DisputeShield-Watchlist-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
   return (
     <Page
       title="Repeat Refunder & Fraud Risk Watchlist"
-      subtitle="Privacy-safe SHA-256 hashed buyer monitoring to stop serial friendly-fraud claims before fulfillment"
+      subtitle="Privacy-safe SHA-256 hashed buyer monitoring & 3PL signature-hold export to stop serial friendly-fraud claims before fulfillment"
       primaryAction={
         <Form method="post">
           <input type="hidden" name="intent" value="simulate_repeat_refunder" />
@@ -266,6 +346,14 @@ export default function RepeatRefunderWatchlistPage() {
           content: showAddForm ? "Hide Manual Flag Form" : "Flag Buyer Manually",
           onAction: () => setShowAddForm((v) => !v),
         },
+        ...(customers.length > 0
+          ? [
+              {
+                content: "Export Watchlist CSV",
+                onAction: handleExportWatchlistCsv,
+              },
+            ]
+          : []),
       ]}
     >
       <BlockStack gap="500">
@@ -330,7 +418,8 @@ export default function RepeatRefunderWatchlistPage() {
                 {stats.signatureHoldCount}
               </Text>
               <Text as="span" variant="bodySm" tone="subdued">
-                Auto-triggered over {formatStoreCurrency(signatureThreshold, currency)} threshold
+                Auto-triggered over{" "}
+                {formatStoreCurrency(signatureThreshold, currency)} threshold
               </Text>
             </BlockStack>
           </Card>
@@ -410,6 +499,18 @@ export default function RepeatRefunderWatchlistPage() {
                 </Text>
               </BlockStack>
               <ButtonGroup>
+                {sampleProfilesCount > 0 && (
+                  <Form method="post">
+                    <input
+                      type="hidden"
+                      name="intent"
+                      value="clear_sample_watchlist"
+                    />
+                    <Button submit loading={isBusy}>
+                      {`Clear Sample (${sampleProfilesCount})`}
+                    </Button>
+                  </Form>
+                )}
                 <Form method="post">
                   <input type="hidden" name="intent" value="sync_orders_risk" />
                   <Button submit loading={isBusy}>
@@ -480,9 +581,12 @@ export default function RepeatRefunderWatchlistPage() {
                 <IndexTable.Row id={c.id} key={c.id} position={idx}>
                   <IndexTable.Cell>
                     <BlockStack gap="050">
-                      <Text as="span" variant="bodyMd" fontWeight="bold">
-                        {c.maskedIdentifier}
-                      </Text>
+                      <InlineStack gap="150" blockAlign="center">
+                        <Text as="span" variant="bodyMd" fontWeight="bold">
+                          {c.maskedIdentifier}
+                        </Text>
+                        {c.isSample && <Badge>Sample</Badge>}
+                      </InlineStack>
                       <Text as="span" variant="bodySm" tone="subdued">
                         {c.reasons[0] || "Monitored buyer"}
                       </Text>

@@ -10,9 +10,7 @@ import {
 } from "~/shopify.server";
 import { enforceShopifyIframeHeaders } from "~/utils/iframe-headers.server";
 
-// 심사 제출 직전 및 GitHub Actions Keep-Warm이 호출하는 상태 검증 헬스체크 라우트
-// 5대 PostgreSQL 테이블(Session, ShopPolicy, DisputeCase, RiskCustomer, SyncedStoreOrder) 전수 정상 여부를 검증하고
-// 비만료(non-expiring) 레거시 오프라인 세션을 0건으로 유지합니다.
+// 심사 제출 직전, Shopify 3.1.3 IP Allowlist 검증(?ip=1) 및 GitHub Actions Keep-Warm이 호출하는 상태 검증 라우트
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   let dbConnected = false;
   let allTablesReady = false;
@@ -42,9 +40,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         },
       }),
       prisma.shopPolicy.count(),
-      prisma.disputeCase.count(),
+      prisma.disputeCase.findFirst({
+        select: { id: true, trackingUrl: true, cardCompany: true },
+      }),
       prisma.riskCustomer.count(),
-      prisma.syncedStoreOrder.count(),
+      prisma.syncedStoreOrder.findFirst({
+        select: { id: true, trackingUrl: true, avsResultCode: true },
+      }),
     ]);
 
     deprecatedOfflineSessionsRemaining = deprecatedCount;
@@ -52,6 +54,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   } catch (err) {
     allTablesReady = false;
     dbError = err instanceof Error ? err.message : String(err);
+  }
+
+  const reqUrl = new URL(request.url);
+  let outboundIp: string | null = null;
+  if (reqUrl.searchParams.get("ip") === "1") {
+    try {
+      const ipResp = await fetch("https://api.ipify.org?format=json", {
+        signal: AbortSignal.timeout(4000),
+      });
+      const ipJson = (await ipResp.json()) as { ip?: string };
+      outboundIp = ipJson.ip || null;
+    } catch {
+      outboundIp = null;
+    }
   }
 
   const headers = enforceShopifyIframeHeaders(new Headers(), request.url);
@@ -70,16 +86,19 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         apiKeyValidFormat &&
         deprecatedOfflineSessionsRemaining === 0,
       service: "DisputeShield Automated Chargeback Defense",
-      version: "1.2.0-zero-error-onepass-review",
+      version: "2.0.0-evergreen-vamp-ip-allowlist-ready",
       timestamp: new Date().toISOString(),
       config: {
         resolvedAppUrl,
-        requestOrigin: new URL(request.url).origin,
+        requestOrigin: reqUrl.origin,
+        renderRegion: cleanEnv(process.env.RENDER_REGION) || null,
+        outboundIp,
         demoMode: cleanEnv(process.env.DEMO_MODE) === "true",
         expiringOfflineTokens: true,
         deprecatedOfflineSessionsRemaining,
         fastHmacWebhooks: true,
         realtimeStoreOrderSync: true,
+        vampRadarAndOrderLookup: true,
         allTablesReady,
         apiKeyValidFormat,
         apiKeyMatchesApp: apiKeyMatchesDefault,
