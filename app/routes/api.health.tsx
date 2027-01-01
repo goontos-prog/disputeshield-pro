@@ -10,53 +10,67 @@ import {
 } from "~/shopify.server";
 import { enforceShopifyIframeHeaders } from "~/utils/iframe-headers.server";
 
-// 심사 제출 직전, Shopify 3.1.3 IP Allowlist 검증(?ip=1) 및 GitHub Actions Keep-Warm이 호출하는 상태 검증 라우트
+let bootDbVerified = false;
+let bootAllTablesReady = false;
+let lastVerifiedAt: string | null = null;
+
+// 부팅 최초 1회 또는 ?db=1 / ?ip=1 호출 시에만 실제 Neon DB 쿼리를 수행하여 일상 헬스체크 시 Neon Scale-to-Zero(100 CU-h 무료 한도) 보호
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  let dbConnected = false;
-  let allTablesReady = false;
+  const reqUrl = new URL(request.url);
+  const forceDbCheck =
+    !bootDbVerified ||
+    reqUrl.searchParams.get("db") === "1" ||
+    reqUrl.searchParams.get("ip") === "1";
+
+  let dbConnected = bootDbVerified && Boolean(cleanEnv(process.env.DATABASE_URL));
+  let allTablesReady = bootAllTablesReady;
   let dbError: string | null = null;
   let deprecatedOfflineSessionsRemaining = 0;
 
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    dbConnected = true;
+  if (forceDbCheck) {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      dbConnected = true;
 
-    await prisma.session
-      .deleteMany({
-        where: {
-          isOnline: false,
-          expires: null,
-          refreshToken: null,
-        },
-      })
-      .catch(() => undefined);
+      await prisma.session
+        .deleteMany({
+          where: {
+            isOnline: false,
+            expires: null,
+            refreshToken: null,
+          },
+        })
+        .catch(() => undefined);
 
-    const [deprecatedCount] = await Promise.all([
-      prisma.session.count({
-        where: {
-          isOnline: false,
-          expires: null,
-          refreshToken: null,
-        },
-      }),
-      prisma.shopPolicy.count(),
-      prisma.disputeCase.findFirst({
-        select: { id: true, trackingUrl: true, cardCompany: true },
-      }),
-      prisma.riskCustomer.count(),
-      prisma.syncedStoreOrder.findFirst({
-        select: { id: true, trackingUrl: true, avsResultCode: true },
-      }),
-    ]);
+      const [deprecatedCount] = await Promise.all([
+        prisma.session.count({
+          where: {
+            isOnline: false,
+            expires: null,
+            refreshToken: null,
+          },
+        }),
+        prisma.shopPolicy.count(),
+        prisma.disputeCase.findFirst({
+          select: { id: true, trackingUrl: true, cardCompany: true },
+        }),
+        prisma.riskCustomer.count(),
+        prisma.syncedStoreOrder.findFirst({
+          select: { id: true, trackingUrl: true, avsResultCode: true },
+        }),
+      ]);
 
-    deprecatedOfflineSessionsRemaining = deprecatedCount;
-    allTablesReady = true;
-  } catch (err) {
-    allTablesReady = false;
-    dbError = err instanceof Error ? err.message : String(err);
+      deprecatedOfflineSessionsRemaining = deprecatedCount;
+      allTablesReady = true;
+      bootDbVerified = true;
+      bootAllTablesReady = true;
+      lastVerifiedAt = new Date().toISOString();
+    } catch (err) {
+      allTablesReady = false;
+      dbError = err instanceof Error ? err.message : String(err);
+    }
   }
 
-  const reqUrl = new URL(request.url);
   let outboundIp: string | null = null;
   if (reqUrl.searchParams.get("ip") === "1") {
     try {
@@ -86,7 +100,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         apiKeyValidFormat &&
         deprecatedOfflineSessionsRemaining === 0,
       service: "DisputeShield Automated Chargeback Defense",
-      version: "2.0.0-evergreen-vamp-ip-allowlist-ready",
+      version: "2.0.1-neon-scale-to-zero-ready",
       timestamp: new Date().toISOString(),
       config: {
         resolvedAppUrl,
@@ -97,6 +111,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         expiringOfflineTokens: true,
         deprecatedOfflineSessionsRemaining,
         fastHmacWebhooks: true,
+        neonScaleToZeroProtected: !forceDbCheck,
+        lastDbVerifiedAt: lastVerifiedAt,
         realtimeStoreOrderSync: true,
         vampRadarAndOrderLookup: true,
         allTablesReady,

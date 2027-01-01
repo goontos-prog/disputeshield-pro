@@ -194,24 +194,4 @@ if (
       }
     })
     .catch(() => undefined);
-
-  const keepWarmTargets = Array.from(
-    new Set([
-      `${resolvedAppUrl}/api/health`,
-      "https://disputeshield-pro.onrender.com/api/health",
-    ])
-  ).filter((u) => u.startsWith("https://"));
-
-  const timer = setInterval(() => {
-    for (const target of keepWarmTargets) {
-      fetch(target, {
-        method: "GET",
-        headers: { "User-Agent": "DisputeShield-SelfWarm/1.0" },
-      }).catch(() => undefined);
-    }
-  }, 4 * 60 * 1000);
-
-  if (typeof timer.unref === "function") {
-    timer.unref();
-  }
 }
