@@ -14,4 +14,4 @@ Production-ready embedded Shopify App built with **Remix, TypeScript, Vite, Shop
 4. **Repeat Refunder & 3PL Signature Watchlist (`/app/risk`)**:
    - Privacy-safe SHA-256 hashed buyer monitoring with automated Low / Medium / High risk scoring, Signature-on-Delivery hold toggles, and 3PL CSV export.
 5. **Store Policy, Managed App Pricing & Compliance (`/app/settings`, `/app/billing`, `/api/health?ip=1`)**:
-   - Shopify Managed App Pricing read-only integration, expiring offline access tokens, mandatory GDPR compliance webhooks, and outbound IP diagnostic support (`3.1.3 IP allowlist`).
+   - Shopify Managed App Pricing read-only integration, expiring offline access tokens, mandatory GDPR compliance webhooks, and outbound IP diagnostic support (`3.1.3 IP allowlist` — Render Oregon `74.220.48.0/20` enforced).
